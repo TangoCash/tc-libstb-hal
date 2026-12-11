@@ -9,11 +9,10 @@
 #include <unistd.h>
 #include <time.h>
 
+#include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
-#include <openssl/sha.h>
-#include <openssl/aes.h>
 #include <openssl/opensslv.h>
 
 #include "misc.h"
@@ -23,6 +22,9 @@
 #include "aes_xcbc_mac.h"
 
 #include "dvbci_ccmgr.h"
+
+#define SAC_ENCRYPT 1
+#define SAC_DECRYPT 0
 
 /* for some debug > set to 1 */
 #define x_debug 0
@@ -185,6 +187,20 @@ struct cert_ctx
 	X509 *ci_device_cert;
 };
 
+static void cert_ctx_free(struct cert_ctx *ctx)
+{
+	if (!ctx)
+		return;
+
+	/* the store holds its own references to what was added to it */
+	X509_free(ctx->ci_device_cert);
+	X509_free(ctx->ci_cust_cert);
+	X509_free(ctx->device_cert);
+	X509_free(ctx->cust_cert);
+	X509_STORE_free(ctx->store);
+	free(ctx);
+}
+
 static int verify_cb(int /*ok*/, X509_STORE_CTX *ctx)
 {
 	if (X509_STORE_CTX_get_error(ctx) == X509_V_ERR_CERT_NOT_YET_VALID)
@@ -202,10 +218,10 @@ static int verify_cb(int /*ok*/, X509_STORE_CTX *ctx)
 	return 0;
 }
 
-static RSA *rsa_privatekey_open(const char *filename)
+static EVP_PKEY *rsa_privatekey_open(const char *filename)
 {
 	FILE *fp;
-	RSA *r = NULL;
+	EVP_PKEY *r;
 
 	fp = fopen(filename, "r");
 	if (!fp)
@@ -214,9 +230,15 @@ static RSA *rsa_privatekey_open(const char *filename)
 		return NULL;
 	}
 
-	PEM_read_RSAPrivateKey(fp, &r, NULL, NULL);
+	r = PEM_read_PrivateKey(fp, NULL, NULL, NULL);
 	if (!r)
 		fprintf(stderr, "read error\n");
+	else if (EVP_PKEY_base_id(r) != EVP_PKEY_RSA)
+	{
+		fprintf(stderr, "%s holds no RSA key\n", filename);
+		EVP_PKEY_free(r);
+		r = NULL;
+	}
 
 	fclose(fp);
 
@@ -390,7 +412,7 @@ struct cc_ctrl_data
 	struct cert_ctx *cert_ctx;
 
 	/* private key of device-cert */
-	RSA *rsa_device_key;
+	EVP_PKEY *rsa_device_key;
 };
 
 static struct element *element_get(struct cc_ctrl_data *cc_data, unsigned int id)
@@ -442,6 +464,12 @@ static bool element_set(struct cc_ctrl_data *cc_data, unsigned int id, const uin
 
 	free(e->data);
 	e->data = (uint8_t *)malloc(size);
+	if (!e->data && size)
+	{
+		memset(e, 0, sizeof(struct element));
+		fprintf(stderr, "out of memory\n");
+		return false;
+	}
 	memcpy(e->data, data, size);
 	e->size = size;
 	e->valid = true;
@@ -456,6 +484,8 @@ static bool element_set_certificate(struct cc_ctrl_data *cc_data, unsigned int i
 	unsigned char *cert_der = NULL;
 	int cert_len;
 
+	bool ret = true;
+
 	cert_len = i2d_X509(cert, &cert_der);
 	if (cert_len <= 0)
 	{
@@ -463,20 +493,23 @@ static bool element_set_certificate(struct cc_ctrl_data *cc_data, unsigned int i
 		return false;
 	}
 
+	/* element_set() keeps a copy */
 	if (!element_set(cc_data, id, cert_der, cert_len))
 	{
 		printf("cannot store element (%d)\n", id);
-		return false;
+		ret = false;
 	}
 
-	return true;
+	OPENSSL_free(cert_der);
+
+	return ret;
 }
 
 static bool element_set_hostid_from_certificate(struct cc_ctrl_data *cc_data, unsigned int id, X509 *cert)
 {
 	X509_NAME *subject;
 	int nid_cn = OBJ_txt2nid("CN");
-	char hostid[20];
+	char hostid[20] = "";
 	uint8_t bin_hostid[8];
 
 	if ((id != 5) && (id != 6))
@@ -617,19 +650,52 @@ static int sac_gen_auth(uint8_t *out, uint8_t *in, unsigned int len, uint8_t *sa
 	return 16;
 }
 
+struct sha256_part
+{
+	const void *data;
+	size_t len;
+};
+
+/* out = SHA256 over the parts in their order; out holds 32 bytes */
+static int sha256(uint8_t *out, const struct sha256_part *parts, unsigned int count)
+{
+	EVP_MD_CTX *md;
+	unsigned int i;
+	int ret = -1;
+
+	md = EVP_MD_CTX_new();
+	if (!md)
+		return -1;
+
+	if (EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1)
+		goto out;
+	for (i = 0; i < count; i++)
+		if (EVP_DigestUpdate(md, parts[i].data, parts[i].len) != 1)
+			goto out;
+	if (EVP_DigestFinal_ex(md, out, NULL) == 1)
+		ret = 0;
+out:
+	if (ret)
+		fprintf(stderr, "%s -> sha256 failed\n", FILENAME);
+	EVP_MD_CTX_free(md);
+
+	return ret;
+}
+
 static void generate_key_seed(struct cc_ctrl_data *cc_data)
 {
 	/* this is triggered by new ns_module */
 
 	/* generate new key_seed -> SEK/SAK key derivation */
-	SHA256_CTX sha;
+	const struct sha256_part parts[] =
+	{
+		{ &cc_data->dhsk[240], 16 },
+		{ element_get_ptr(cc_data, 22), element_get_buf(cc_data, NULL, 22) },
+		{ element_get_ptr(cc_data, 20), element_get_buf(cc_data, NULL, 20) },
+		{ element_get_ptr(cc_data, 21), element_get_buf(cc_data, NULL, 21) },
+	};
 
-	SHA256_Init(&sha);
-	SHA256_Update(&sha, &cc_data->dhsk[240], 16);
-	SHA256_Update(&sha, element_get_ptr(cc_data, 22), element_get_buf(cc_data, NULL, 22));
-	SHA256_Update(&sha, element_get_ptr(cc_data, 20), element_get_buf(cc_data, NULL, 20));
-	SHA256_Update(&sha, element_get_ptr(cc_data, 21), element_get_buf(cc_data, NULL, 21));
-	SHA256_Final(cc_data->ks_host, &sha);
+	sha256(cc_data->ks_host, parts, 4);
 }
 
 static void generate_ns_host(struct cc_ctrl_data *cc_data)
@@ -642,17 +708,14 @@ static void generate_ns_host(struct cc_ctrl_data *cc_data)
 
 static int generate_SAK_SEK(uint8_t *sak, uint8_t *sek, const uint8_t *ks_host)
 {
-	AES_KEY key;
 	const uint8_t key_data[16] = { 0xea, 0x74, 0xf4, 0x71, 0x99, 0xd7, 0x6f, 0x35, 0x89, 0xf0, 0xd1, 0xdf, 0x0f, 0xee, 0xe3, 0x00 };
 	uint8_t dec[32];
 	int i;
 
 	/* key derivation of sak & sek */
 
-	AES_set_encrypt_key(key_data, 128, &key);
-
-	for (i = 0; i < 2; i++)
-		AES_ecb_encrypt(&ks_host[16 * i], &dec[16 * i], &key, 1);
+	if (aes_128_ecb_encrypt(key_data, ks_host, dec, sizeof(dec)))
+		return -1;
 
 	for (i = 0; i < 16; i++)
 		sek[i] = ks_host[i] ^ dec[i];
@@ -665,19 +728,23 @@ static int generate_SAK_SEK(uint8_t *sak, uint8_t *sek, const uint8_t *ks_host)
 
 static int sac_crypt(uint8_t *dst, const uint8_t *src, unsigned int len, const uint8_t *key_data, int encrypt)
 {
-	uint8_t iv[16] = { 0xf7, 0x70, 0xb0, 0x36, 0x03, 0x61, 0xf7, 0x96, 0x65, 0x74, 0x8a, 0x26, 0xea, 0x4e, 0x85, 0x41 };
-	AES_KEY key;
+	const uint8_t iv[16] = { 0xf7, 0x70, 0xb0, 0x36, 0x03, 0x61, 0xf7, 0x96, 0x65, 0x74, 0x8a, 0x26, 0xea, 0x4e, 0x85, 0x41 };
+	unsigned int blocks = len & ~15U;
 
-	/* AES_ENCRYPT is '1' */
+	/* SAC_ENCRYPT is '1' */
 #if x_debug
 	printf("%s -> %s\n", FILENAME, __FUNCTION__);
 #endif
-	if (encrypt)
-		AES_set_encrypt_key(key_data, 128, &key);
-	else
-		AES_set_decrypt_key(key_data, 128, &key);
+	/* what is sent is padded to whole blocks; a short tail of what came
+	 * in is copied as it is and fails the check of its signature */
+	if (blocks < len && dst != src)
+		memmove(&dst[blocks], &src[blocks], len - blocks);
 
-	AES_cbc_encrypt(src, dst, len, &key, iv, encrypt);
+	if (aes_128_cbc_crypt(key_data, iv, src, dst, blocks, encrypt))
+	{
+		fprintf(stderr, "%s -> %s failed\n", FILENAME, __FUNCTION__);
+		return -1;
+	}
 
 	return 0;
 }
@@ -728,6 +795,12 @@ static int check_ci_certificates(struct cc_ctrl_data *cc_data)
 	}
 #endif
 
+	/* those of an earlier authentication */
+	X509_free(ctx->ci_device_cert);
+	ctx->ci_device_cert = NULL;
+	X509_free(ctx->ci_cust_cert);
+	ctx->ci_cust_cert = NULL;
+
 	/* import CICAM_BrandCert */
 	if ((ctx->ci_cust_cert = import_ci_certificates(cc_data, 8)) == NULL)
 	{
@@ -755,15 +828,17 @@ static int check_ci_certificates(struct cc_ctrl_data *cc_data)
 static int generate_akh(struct cc_ctrl_data *cc_data)
 {
 	uint8_t akh[32];
-	SHA256_CTX sha;
+	const struct sha256_part parts[] =
+	{
+		{ element_get_ptr(cc_data, 6), element_get_buf(cc_data, NULL, 6) },
+		{ element_get_ptr(cc_data, 5), element_get_buf(cc_data, NULL, 5) },
+		{ cc_data->dhsk, 256 },
+	};
 
 	printf("%s -> %s\n", FILENAME, __FUNCTION__);
 
-	SHA256_Init(&sha);
-	SHA256_Update(&sha, element_get_ptr(cc_data, 6), element_get_buf(cc_data, NULL, 6));
-	SHA256_Update(&sha, element_get_ptr(cc_data, 5), element_get_buf(cc_data, NULL, 5));
-	SHA256_Update(&sha, cc_data->dhsk, 256);
-	SHA256_Final(akh, &sha);
+	if (sha256(akh, parts, 3))
+		return -1;
 
 	element_set(cc_data, 22, akh, sizeof(akh));
 
@@ -817,6 +892,11 @@ static int restart_dh_challenge(struct cc_ctrl_data *cc_data)
 	if (!cc_data->cert_ctx)
 	{
 		ctx = (struct cert_ctx *)calloc(1, sizeof(struct cert_ctx));
+		if (!ctx)
+		{
+			fprintf(stderr, "out of memory\n");
+			return -1;
+		}
 		cc_data->cert_ctx = ctx;
 	}
 	else
@@ -824,8 +904,14 @@ static int restart_dh_challenge(struct cc_ctrl_data *cc_data)
 		ctx = cc_data->cert_ctx;
 	}
 
-	/* load certificates and device key */
-	certificate_load_and_check(ctx, ROOT_CERT);
+	/* load certificates and device key; the root CA only once, as it makes
+	 * the store, and those of an earlier challenge are let go first */
+	if (!ctx->store)
+		certificate_load_and_check(ctx, ROOT_CERT);
+	X509_free(ctx->device_cert);
+	ctx->device_cert = NULL;
+	X509_free(ctx->cust_cert);
+	ctx->cust_cert = NULL;
 	ctx->cust_cert = certificate_load_and_check(ctx, CUSTOMER_CERT);
 	ctx->device_cert = certificate_load_and_check(ctx, DEVICE_CERT);
 
@@ -845,6 +931,7 @@ static int restart_dh_challenge(struct cc_ctrl_data *cc_data)
 	if (!element_set_hostid_from_certificate(cc_data, 5, ctx->device_cert))
 		fprintf(stderr, "cannot set hostid in elements\n");
 
+	EVP_PKEY_free(cc_data->rsa_device_key);
 	cc_data->rsa_device_key = rsa_privatekey_open(DEVICE_CERT);
 	if (!cc_data->rsa_device_key)
 	{
@@ -878,22 +965,27 @@ static int restart_dh_challenge(struct cc_ctrl_data *cc_data)
 
 static int generate_uri_confirm(struct cc_ctrl_data *cc_data, const uint8_t *sak)
 {
-	SHA256_CTX sha;
 	uint8_t uck[32];
 	uint8_t uri_confirm[32];
+	const struct sha256_part uck_parts[] =
+	{
+		{ sak, 16 },
+	};
+	const struct sha256_part uri_parts[] =
+	{
+		{ element_get_ptr(cc_data, 25), element_get_buf(cc_data, NULL, 25) },
+		{ uck, 32 },
+	};
 
 	printf("%s -> %s\n", FILENAME, __FUNCTION__);
 
 	/* calculate UCK (uri confirmation key) */
-	SHA256_Init(&sha);
-	SHA256_Update(&sha, sak, 16);
-	SHA256_Final(uck, &sha);
+	if (sha256(uck, uck_parts, 1))
+		return -1;
 
 	/* calculate uri_confirm */
-	SHA256_Init(&sha);
-	SHA256_Update(&sha, element_get_ptr(cc_data, 25), element_get_buf(cc_data, NULL, 25));
-	SHA256_Update(&sha, uck, 32);
-	SHA256_Final(uri_confirm, &sha);
+	if (sha256(uri_confirm, uri_parts, 2))
+		return -1;
 
 	element_set(cc_data, 27, uri_confirm, 32);
 
@@ -903,7 +995,6 @@ static int generate_uri_confirm(struct cc_ctrl_data *cc_data, const uint8_t *sak
 static void check_new_key(struct cc_ctrl_data *cc_data)
 {
 	const uint8_t s_key[16] = { 0x3e, 0x20, 0x15, 0x84, 0x2c, 0x37, 0xce, 0xe3, 0xd6, 0x14, 0x57, 0x3e, 0x3a, 0xab, 0x91, 0xb6 };
-	AES_KEY aes_ctx;
 	uint8_t dec[32];
 	uint8_t *kp;
 	uint8_t slot;
@@ -922,9 +1013,8 @@ static void check_new_key(struct cc_ctrl_data *cc_data)
 	kp = element_get_ptr(cc_data, 12);
 	element_get_buf(cc_data, &slot, 28);
 
-	AES_set_encrypt_key(s_key, 128, &aes_ctx);
-	for (i = 0; i < 32; i += 16)
-		AES_ecb_encrypt(&kp[i], &dec[i], &aes_ctx, 1);
+	if (aes_128_ecb_encrypt(s_key, kp, dec, sizeof(dec)))
+		return;
 
 	for (i = 0; i < 32; i++)
 	{
@@ -1263,7 +1353,7 @@ bool eDVBCIContentControlManagerSession::ci_ccmgr_cc_sac_send(eDVBCISlot *tslot,
 		printf("%02x ", data[i]);
 	printf("\n");
 #endif
-	sac_crypt(&data[8], &data[8], pos - 8, cc_data->sek, AES_ENCRYPT);
+	sac_crypt(&data[8], &data[8], pos - 8, cc_data->sek, SAC_ENCRYPT);
 
 	sendAPDU(tag, data, pos);
 	return true;
@@ -1286,7 +1376,7 @@ bool eDVBCIContentControlManagerSession::ci_ccmgr_cc_sac_data_req(eDVBCISlot *ts
 		return false;
 
 	memcpy(tmp, data, 8);
-	sac_crypt(&tmp[8], &data[8], len - 8, cc_data->sek, AES_DECRYPT);
+	sac_crypt(&tmp[8], &data[8], len - 8, cc_data->sek, SAC_DECRYPT);
 	data = tmp;
 #if y_debug
 	printf("decryted > ");
@@ -1356,6 +1446,8 @@ void eDVBCIContentControlManagerSession::ci_ccmgr_doClose(eDVBCISlot *tslot)
 	descrambler_deinit();
 
 	element_init(data);
+	EVP_PKEY_free(data->rsa_device_key);
+	cert_ctx_free(data->cert_ctx);
 	free(data);
 	tslot->private_data = NULL;
 }
