@@ -1116,7 +1116,9 @@ cCA::cCA(int Slots)
 
 	for (int i = 0; i < Slots; i++)
 	{
-		eDVBCISlot *slot = (eDVBCISlot *) malloc(sizeof(eDVBCISlot));
+		/* new with (): the slot holds C++ containers that need their
+		 * constructors, and every other field starts zeroed */
+		eDVBCISlot *slot = new eDVBCISlot();
 		slot->slot = i;
 		slot->fd = -1;
 		slot->connection_id = 0;
@@ -1171,7 +1173,7 @@ cCA::cCA(int Slots)
 		ioctl(slot->fd, 0);
 		usleep(200000);
 		/* create a thread for each slot */
-		if (slot->fd > 0)
+		if (slot->fd >= 0)
 		{
 			if (pthread_create(&slot->slot_thread, 0, execute_thread, (void *)slot))
 			{
@@ -1198,6 +1200,19 @@ void cCA::ModuleReset(enum CA_SLOT_TYPE, uint32_t slot)
 	}
 	if (haveFound)
 	{
+		/* FIXME: the reset tears the slot down in the caller's thread.
+		 * It sets eStatusReset and waits a fixed 200 ms for the slot
+		 * thread to park in slot_pollthread(), but nothing confirms that
+		 * the slot thread has left the message it was handling. A CI+
+		 * authentication still running then works on the session data
+		 * and element buffers that ci_ccmgr_doClose() frees below, and on
+		 * sessions whose table entries deleteSessions() clears. The
+		 * teardown belongs in the slot thread: request the reset, let
+		 * slot_pollthread() close the sessions between two messages, and
+		 * wait for that. A handshake on the status alone does not do,
+		 * ci_inserted() and ci_removed() set it as well. Until then
+		 * ci_ccmgr_doClose() leaves the device key and the certificate
+		 * context allocated. */
 		(*it)->status = eStatusReset;
 		usleep(200000);
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
@@ -1246,7 +1261,7 @@ void cCA::ModuleReset(enum CA_SLOT_TYPE, uint32_t slot)
 
 		while ((*it)->sendqueue.size())
 		{
-			delete [](*it)->sendqueue.top().data;
+			free((*it)->sendqueue.top().data);
 			(*it)->sendqueue.pop();
 		}
 
@@ -1340,7 +1355,7 @@ void cCA::ci_removed(eDVBCISlot *slot)
 
 	while (slot->sendqueue.size())
 	{
-		delete [] slot->sendqueue.top().data;
+		free(slot->sendqueue.top().data);
 		slot->sendqueue.pop();
 	}
 	slot->camIsReady = false;
@@ -1440,7 +1455,7 @@ FROM_FIRST:
 						int res = write(slot->fd, qe.data, qe.len);
 						if (res >= 0 && (unsigned int)res == qe.len)
 						{
-							delete [] qe.data;
+							free(qe.data);
 							slot->sendqueue.pop();
 						}
 						else
@@ -1515,14 +1530,14 @@ FROM_FIRST:
 bool cCA::SendCaPMT(eDVBCISlot *slot)
 {
 	printf("%s -> %s\n", FILENAME, __func__);
-	if (slot->fd > 0)
+	if (slot->fd >= 0)
 	{
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
 		setInputSource(slot, true);
 #endif
 		setSource(slot);
 	}
-	if ((slot->fd > 0) && (slot->camIsReady))
+	if ((slot->fd >= 0) && (slot->camIsReady))
 	{
 		if (slot->hasCAManager)
 		{
@@ -1585,7 +1600,7 @@ SlotIt cCA::GetSlot(unsigned int slot)
 bool cCA::SendNullPMT(eDVBCISlot *slot)
 {
 	printf("%s > %s >**\n", FILENAME, __func__);
-	if ((slot->fd > 0) && (slot->camIsReady) && (slot->hasCAManager))
+	if ((slot->fd >= 0) && (slot->camIsReady) && (slot->hasCAManager))
 	{
 		slot->camgrSession->sendSPDU(0x90, 0, 0, NullPMT, 50);
 	}

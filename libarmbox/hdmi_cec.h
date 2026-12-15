@@ -22,6 +22,10 @@
 
 #include <OpenThreads/Thread>
 #include <OpenThreads/Condition>
+#include <OpenThreads/Mutex>
+
+#include <atomic>
+#include <cstdint>
 
 #include "video_lib.h"
 
@@ -81,15 +85,40 @@ class hdmi_cec : public OpenThreads::Thread
 		bool tv_off;
 		bool active_source;
 		bool other_source;	// another device is known to be the active source
+		bool tv_slept;	// the television went to standby and was not seen on since
+		/* until when a power report of the television answers the query sent
+		   with the standby, in milliseconds of the monotonic clock; 0: none */
+		int64_t tv_answer_until;
 		void HandleStateChange();
 		void ReplyDeckStatus(unsigned char destination);
+		int wakeFd;	// eventfd the CEC thread waits on beside the device
+		void Wake();
+		/* guards standby, tv_off, active_source, other_source, tv_slept and
+		   tv_answer_until, which the CEC thread shares with the caller's
+		   thread, what other threads hand to the CEC thread,
+		   logicalAddress, which only the CEC thread writes while it runs
+		   and other threads read to send, and audio_destination with what
+		   the box heard from that device (the audio_ members) */
+		OpenThreads::Mutex state_lock;
+		bool reconfigure;	// a new mode waits for the CEC thread
+		unsigned char requested_type;	// that mode
+		bool announce;	// the box woke and waits for the CEC thread to announce it
+		void ClaimLogicalAddress();
+		void HandleRequests();
+		void ViewOn();
+		bool Announcing();
+		unsigned char Initiator();
+		bool Asleep();
+		bool TvOff();
 		unsigned char audio_destination;
 		void (*event_callback)(int);
 		void SendActiveSource();
 		void Notify(VIDEO_HDMI_CEC_EVENT event);
-		void SourceChange(const unsigned char *path, const char *what);
+		void SourceChange(const unsigned char *path, const char *what, bool route);
 	protected:
-		bool running;
+		/* set and cleared on the caller's thread, read by the CEC thread
+		   while it runs */
+		std::atomic<bool> running;
 	public:
 		~hdmi_cec();
 		static hdmi_cec *getInstance();
@@ -108,7 +137,38 @@ class hdmi_cec : public OpenThreads::Thread
 		bool isMuted() { return muted; };
 		int GetAudioDestination() { return (int)audio_destination; }
 		void SetAudioDestination(int audio_dest);
+		/* The callback runs on the CEC thread. It hands the event on and
+		   does not change the CEC mode: Stop() cannot wait for the thread
+		   it runs on. */
 		void SetEventCallback(void (*callback)(int)) { event_callback = callback; }
+		bool EventCurrent(int event);
+		// what the box last heard from the device volume and mute go to, a VIDEO_HDMI_CEC_AUDIO
+		int GetAudioState();
+		/* The same once it has heard from the device or ms milliseconds have
+		   passed, while a question to the device is out; with nothing heard
+		   and no question out it asks the device first. */
+		int AwaitAudioState(int ms);
+	private:
+		/* The device volume and mute go to, as the box heard it, under
+		   state_lock. Behind the members above, whose places the inline
+		   getters of a program built against an earlier header read. */
+		int audio_state;	// a VIDEO_HDMI_CEC_AUDIO
+		int64_t audio_seen;	// its last answer, in ms of the monotonic clock; 0: none since the reset
+		bool audio_probes;	// volume and mute go to it, so the box asks it
+		bool audio_probing;	// a question to it is due or out
+		uint32_t audio_probe_seq;	// the kernel's sequence number of the question out; 0: not sent yet
+		int64_t audio_probe_due;	// when the CEC thread asks it, in ms of the monotonic clock; 0: not
+		bool audio_changed;	// its state changed, and the CEC thread has yet to report it
+		uint32_t audio_probe_gen;	// counts the resets and the questions asked, so that a question out before leaves a newer one alone
+		void ResetAudio();
+		bool AskAudio();
+		bool AudioSign(int sign);
+		bool AudioResult(unsigned char destination, uint32_t sequence, unsigned char status);
+		void AudioHeard(unsigned char initiator);
+		bool AudioUnsent(unsigned char destination, int error);
+		void ProbeIfDue();
+		int AudioWait();
+		unsigned char AudioDestination();
 };
 
 #endif // __HDMI_CEC_H__

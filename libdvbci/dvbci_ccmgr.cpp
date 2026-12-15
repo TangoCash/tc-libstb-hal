@@ -67,7 +67,7 @@ static bool get_authdata(uint8_t *host_id, uint8_t *dhsk, uint8_t *akh, unsigned
 	get_authdata_filename(filename, sizeof(filename), slot);
 
 	fd = open(filename, O_RDONLY);
-	if (fd <= 0)
+	if (fd < 0)
 	{
 		fprintf(stderr, "cannot open %s\n", filename);
 		return false;
@@ -126,7 +126,7 @@ static bool write_authdata(unsigned int slot, const uint8_t *host_id, const uint
 	get_authdata_filename(filename, sizeof(filename), slot);
 
 	fd = open(filename, O_CREAT | O_WRONLY | O_TRUNC, S_IRUSR | S_IWUSR);
-	if (fd <= 0)
+	if (fd < 0)
 	{
 		printf("cannot open %s for writing - authdata not stored\n", filename);
 		return false;
@@ -186,20 +186,6 @@ struct cert_ctx
 	X509 *ci_cust_cert;
 	X509 *ci_device_cert;
 };
-
-static void cert_ctx_free(struct cert_ctx *ctx)
-{
-	if (!ctx)
-		return;
-
-	/* the store holds its own references to what was added to it */
-	X509_free(ctx->ci_device_cert);
-	X509_free(ctx->ci_cust_cert);
-	X509_free(ctx->device_cert);
-	X509_free(ctx->cust_cert);
-	X509_STORE_free(ctx->store);
-	free(ctx);
-}
 
 static int verify_cb(int /*ok*/, X509_STORE_CTX *ctx)
 {
@@ -573,9 +559,9 @@ static unsigned int element_get_buf(struct cc_ctrl_data *cc_data, uint8_t *dest,
 	return e->size;
 }
 
-static unsigned int element_get_req(struct cc_ctrl_data *cc_data, uint8_t *dest, unsigned int id)
+static unsigned int element_get_req(struct cc_ctrl_data *cc_data, uint8_t *dest, unsigned int room, unsigned int id)
 {
-	unsigned int len = element_get_buf(cc_data, &dest[3], id);
+	unsigned int len = element_get_buf(cc_data, NULL, id);
 
 	if (len == 0)
 	{
@@ -583,6 +569,15 @@ static unsigned int element_get_req(struct cc_ctrl_data *cc_data, uint8_t *dest,
 		return 0;
 	}
 
+	/* the module chooses the items and their number, and an item it sent
+	 * itself has the length the module gave it */
+	if (3 + len > room)
+	{
+		fprintf(stderr, "element %d of %u bytes does not fit the answer\n", id, len);
+		return 0;
+	}
+
+	element_get_buf(cc_data, &dest[3], id);
 	dest[0] = id;
 	dest[1] = len >> 8;
 	dest[2] = len;
@@ -735,8 +730,9 @@ static int sac_crypt(uint8_t *dst, const uint8_t *src, unsigned int len, const u
 #if x_debug
 	printf("%s -> %s\n", FILENAME, __FUNCTION__);
 #endif
-	/* what is sent is padded to whole blocks; a short tail of what came
-	 * in is copied as it is and fails the check of its signature */
+	/* only whole blocks go through CBC: what is sent is padded to them,
+	 * and a message that came in with a tail is refused before this; a
+	 * tail would be copied as it is */
 	if (blocks < len && dst != src)
 		memmove(&dst[blocks], &src[blocks], len - blocks);
 
@@ -752,15 +748,18 @@ static int sac_crypt(uint8_t *dst, const uint8_t *src, unsigned int len, const u
 static X509 *import_ci_certificates(struct cc_ctrl_data *cc_data, unsigned int id)
 {
 	struct cert_ctx *ctx = cc_data->cert_ctx;
+	/* the module sets the length of its certificates: decode the stored
+	 * element in place instead of copying it into a fixed buffer */
+	const uint8_t *der = element_get_ptr(cc_data, id);
+	unsigned int len = element_get_buf(cc_data, NULL, id);
 	X509 *cert;
-	uint8_t buf[2048];
-	unsigned int len;
 
 	printf("%s -> %s\n", FILENAME, __FUNCTION__);
 
-	len = element_get_buf(cc_data, buf, id);
+	if (!der || !len)
+		return NULL;
 
-	cert = certificate_import_and_check(ctx, buf, len);
+	cert = certificate_import_and_check(ctx, der, len);
 	if (!cert)
 	{
 		printf("cannot read/verify DER cert\n");
@@ -775,6 +774,11 @@ static int check_ci_certificates(struct cc_ctrl_data *cc_data)
 	struct cert_ctx *ctx = cc_data->cert_ctx;
 
 	printf("%s -> %s\n", FILENAME, __FUNCTION__);
+
+	/* restart_dh_challenge() creates the context at the module's auth
+	 * nonce; before it there is nothing to check the certificates with */
+	if (!ctx)
+		return -1;
 
 	/* check if both certificates are available before we push and verify them */
 
@@ -1146,7 +1150,7 @@ static int data_get_loop(struct cc_ctrl_data *cc_data, const unsigned char *data
 	return pos;
 }
 
-static int data_req_loop(struct cc_ctrl_data *cc_data, unsigned char *dest, const unsigned char *data, unsigned int datalen, unsigned int items)
+static int data_req_loop(struct cc_ctrl_data *cc_data, unsigned char *dest, unsigned int room, const unsigned char *data, unsigned int datalen, unsigned int items)
 {
 	int dt_id;
 	unsigned int i;
@@ -1165,7 +1169,7 @@ static int data_req_loop(struct cc_ctrl_data *cc_data, unsigned char *dest, cons
 		printf("req element %d\n", dt_id);
 #endif
 		data_req_handle_new(cc_data, dt_id);    /* check if there is any action needed before we answer */
-		len = element_get_req(cc_data, dest, dt_id);
+		len = element_get_req(cc_data, dest, room, dt_id);
 		if (len == 0)
 		{
 			printf("cannot get element %d\n", dt_id);
@@ -1182,6 +1186,7 @@ static int data_req_loop(struct cc_ctrl_data *cc_data, unsigned char *dest, cons
 
 		pos += len;
 		dest += len;
+		room -= len;
 	}
 
 	return pos;
@@ -1285,7 +1290,7 @@ bool eDVBCIContentControlManagerSession::ci_ccmgr_cc_data_req(eDVBCISlot *tslot,
 	dest[0] = id_bitmask;
 	dest[1] = dt_nr;
 
-	answ_len = data_req_loop(cc_data, &dest[2], &data[rp], len - rp, dt_nr);
+	answ_len = data_req_loop(cc_data, &dest[2], sizeof(dest) - 2, &data[rp], len - rp, dt_nr);
 	if (answ_len <= 0)
 	{
 		fprintf(stderr, "cannot req data\n");
@@ -1375,6 +1380,14 @@ bool eDVBCIContentControlManagerSession::ci_ccmgr_cc_sac_data_req(eDVBCISlot *ts
 	if (len < 10)
 		return false;
 
+	/* the module pads what it signs and encrypts to whole blocks, as we
+	 * do: a message with a tail does not follow that format */
+	if ((len - 8) % 16)
+	{
+		fprintf(stderr, "SAC message of %u bytes ends in a partial block\n", len);
+		return false;
+	}
+
 	memcpy(tmp, data, 8);
 	sac_crypt(&tmp[8], &data[8], len - 8, cc_data->sek, SAC_DECRYPT);
 	data = tmp;
@@ -1413,7 +1426,9 @@ bool eDVBCIContentControlManagerSession::ci_ccmgr_cc_sac_data_req(eDVBCISlot *ts
 	dest[pos++] = id_bitmask;
 	dest[pos++] = dt_nr;    /* dt_nbr */
 
-	answ_len = data_req_loop(cc_data, &dest[pos], &data[rp], len - rp, dt_nr);
+	/* ci_ccmgr_cc_sac_send() pads what follows the 8-byte header to whole
+	 * 16-byte blocks and appends the 16-byte MAC, in dest as well */
+	answ_len = data_req_loop(cc_data, &dest[pos], 8 + (sizeof(dest) - 8 - 16) / 16 * 16 - pos, &data[rp], len - rp, dt_nr);
 	if (answ_len <= 0)
 	{
 		fprintf(stderr, "cannot req data\n");
@@ -1445,9 +1460,17 @@ void eDVBCIContentControlManagerSession::ci_ccmgr_doClose(eDVBCISlot *tslot)
 
 	descrambler_deinit();
 
+	/* the data comes with the module's open request: a reset or a
+	 * removal can close the session before it */
+	if (!data)
+		return;
+
+	/* The device key and the certificate context with its store and
+	 * certificates are not freed here, so a close leaks whichever of
+	 * them an authentication loaded: a module reset runs this close in
+	 * the caller's thread while the slot thread may still sign with the
+	 * key or check a certificate (see the FIXME in cCA::ModuleReset()). */
 	element_init(data);
-	EVP_PKEY_free(data->rsa_device_key);
-	cert_ctx_free(data->cert_ctx);
 	free(data);
 	tslot->private_data = NULL;
 }

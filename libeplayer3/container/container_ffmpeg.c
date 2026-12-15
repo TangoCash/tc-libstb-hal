@@ -181,6 +181,7 @@ static int64_t calcPts(uint32_t avContextIdx, AVStream *stream, int64_t pts);
 static int64_t doCalcPts(int64_t start_time, const AVRational time_base, int64_t pts);
 void LinuxDvbBuffSetStamp(void *stamp);
 static int32_t container_ffmpeg_stop(Context_t *context);
+static void container_ffmpeg_release(void);
 static int32_t isHlsInput(const AVFormatContext *ctx);
 static int hls_ad_debug_enabled(void);
 static int hls_ad_debug_uri_matches(const char *uri);
@@ -758,6 +759,30 @@ static int32_t isHlsInput(const AVFormatContext *ctx)
 	return (strstr(ctx->iformat->name, "hls") != NULL) || (strstr(ctx->iformat->name, "applehttp") != NULL);
 }
 
+/* Whether one of the streams before the n-th already has this id. */
+static int32_t streamIdUsed(const AVFormatContext *ctx, uint32_t n, int id)
+{
+	uint32_t j;
+	for (j = 0; j < n; j++)
+	{
+		if (ctx->streams[j]->id == id)
+			return 1;
+	}
+	return 0;
+}
+
+/* Whether stream is video that Codec2Encoding names an encoding for and
+ * not an attached picture (AV_DISPOSITION_ATTACHED_PIC). */
+static int32_t isVideoWithEncoding(AVStream *stream)
+{
+	int32_t version = 0;
+	if (get_codecpar(stream)->codec_type != AVMEDIA_TYPE_VIDEO || (stream->disposition & AV_DISPOSITION_ATTACHED_PIC))
+		return 0;
+	return Codec2Encoding((int32_t)get_codecpar(stream)->codec_id, (int32_t)get_codecpar(stream)->codec_type,
+		(uint8_t *)get_codecpar(stream)->extradata, (int)get_codecpar(stream)->extradata_size,
+		(int)get_codecpar(stream)->profile, &version) != NULL;
+}
+
 static int hls_ad_debug_enabled(void)
 {
 	static int initialized = 0;
@@ -1317,8 +1342,9 @@ static void FFMPEGThread(Context_t *context)
 	int32_t out_sample_rate = 44100;
 	int32_t out_channels = 2;
 	uint64_t out_channel_layout = AV_CH_LAYOUT_STEREO;
-	/* once per stream: the first PCM packet before it is decoded, and a
-	   resampler that cannot be set up */
+	/* logged once: the first PCM packet before it is decoded in this
+	   playback, and a resampler that cannot be set up until the next
+	   restart of the resampler (after a seek or a decoder error) */
 	int32_t pcm_first_logged = 0;
 	int32_t swr_error_logged = 0;
 	uint32_t cAVIdx = 0;
@@ -1998,10 +2024,16 @@ static void FFMPEGThread(Context_t *context)
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
 							/* FFmpeg 7 dropped the in_/out_channel_layout masks; the
 							   AVChannelLayout options exist since FFmpeg 5.1 */
-							AVChannelLayout out_ch_layout;
-							av_channel_layout_from_mask(&out_ch_layout, out_channel_layout);
-							av_opt_set_chlayout(swr, "in_chlayout",     &c->ch_layout,      0);
-							av_opt_set_chlayout(swr, "out_chlayout",    &out_ch_layout,     0);
+							AVChannelLayout out_ch_layout = { 0 };
+							/* a mask of 0 (a channel count without a default layout,
+							   no downmix) makes no layout: the input's is kept then */
+							e = av_channel_layout_from_mask(&out_ch_layout, out_channel_layout);
+							if (e < 0)
+								e = av_channel_layout_copy(&out_ch_layout, &c->ch_layout);
+							if (e >= 0)
+								e = av_opt_set_chlayout(swr, "in_chlayout",  &c->ch_layout,  0);
+							if (e >= 0)
+								e = av_opt_set_chlayout(swr, "out_chlayout", &out_ch_layout, 0);
 							av_channel_layout_uninit(&out_ch_layout);
 #else
 							av_opt_set_int(swr, "in_channel_layout",    c->channel_layout,  0);
@@ -2012,14 +2044,15 @@ static void FFMPEGThread(Context_t *context)
 							av_opt_set_int(swr, "in_sample_fmt",        c->sample_fmt,      0);
 							av_opt_set_int(swr, "out_sample_fmt",       AV_SAMPLE_FMT_S16,  0);
 
-							e = swr_init(swr);
+							if (e >= 0)
+								e = swr_init(swr);
 							if (e < 0)
 							{
-								/* ffmpeg_err() is compiled out via FFMPEG_SILENT; say it once per stream */
+								/* ffmpeg_err() is compiled out via FFMPEG_SILENT; say it once until the resampler restarts */
 								if (!swr_error_logged)
 								{
 									swr_error_logged = 1;
-									hal_info("[container_ffmpeg] swr_init: %d (ocl=0x%llx isr=%d osr=%d isf=%d osf=%d), PCM audio dropped\n",
+									hal_info("[container_ffmpeg] resampler setup: %d (ocl=0x%llx isr=%d osr=%d isf=%d osf=%d), PCM audio dropped\n",
 										e, (unsigned long long)out_channel_layout, c->sample_rate, out_sample_rate, (int)c->sample_fmt, (int)AV_SAMPLE_FMT_S16);
 								}
 								swr_free(&swr);
@@ -2261,7 +2294,6 @@ static void FFMPEGThread(Context_t *context)
 	mpeg4p2_context_close(mpeg4p2_context);
 #endif
 
-	hasPlayThreadStarted = 0;
 	context->playback->isPlaying = 0;
 	seek_target_seconds = 0;
 	do_seek_target_seconds = 0;
@@ -2269,9 +2301,12 @@ static void FFMPEGThread(Context_t *context)
 
 	if (context && context->playback)
 	{
-		container_ffmpeg_stop(context);
+		container_ffmpeg_release();
 	}
 
+	/* Cleared last: container_ffmpeg_stop() waits for this, so it returns
+	 * only once this thread is done with avContextTab[]. */
+	hasPlayThreadStarted = 0;
 	ffmpeg_printf(10, "terminating\n");
 }
 
@@ -3154,6 +3189,32 @@ int32_t container_ffmpeg_init(Context_t *context, PlayFiles_t *playFilesNames)
 		ffmpeg_printf(10, "second filename %s\n", playFilesNames->szSecondFile);
 	}
 
+	/* container_ffmpeg_stop() gives up on the player thread after 5 s, for
+	 * instance while it waits in a name lookup ffmpeg cannot interrupt. That
+	 * thread works on avContextTab[] until it clears hasPlayThreadStarted,
+	 * so nothing may be opened before. A thread on its way out gets a
+	 * second; a stuck one gets the stop request and ends once the lookup
+	 * returns. */
+	int32_t wait_time = 100;
+	while (hasPlayThreadStarted && (--wait_time) > 0)
+	{
+		usleep(10000);
+	}
+
+	if (hasPlayThreadStarted)
+	{
+		char error[512];
+		int32_t err = AVERROR(EBUSY);
+
+		av_strerror(err, error, sizeof(error));
+		printf("{\"log\":\"Player thread of the previous stream still running, not opening '%s'\"}\n", playFilesNames->szFirstFile);
+		context->playback->lastOpenErrorCode = err;
+		snprintf(context->playback->lastOpenErrorMessage, PLAYBACK_LAST_ERROR_MSG_SIZE, "%s", error);
+		E2iSendMsg("{\"FF_ERROR\":{\"msg\":\"%s\",\"code\":%i}}\n", error, err);
+		PlaybackDieNow(1);
+		return cERR_CONTAINER_FFMPEG_ERR;
+	}
+
 	/* initialize ffmpeg */
 	wrapped_register_all();
 	avformat_network_init();
@@ -3168,6 +3229,12 @@ int32_t container_ffmpeg_init(Context_t *context, PlayFiles_t *playFilesNames)
 	//av_log_set_callback(ffmpeg_silen_callback);
 #endif
 
+	/* A stop request ends one stream, not the next one. The player thread
+	 * of the stopped stream raises it again on its way out; if that thread
+	 * outlived container_ffmpeg_stop(), this happens after PlaybackClose()
+	 * cleared it, nothing would clear it again, and interrupt_cb() would
+	 * end every later open at once with AVERROR_EXIT. */
+	PlaybackDieNow(2);
 	context->playback->abortRequested = 0;
 	int32_t res = container_ffmpeg_init_av_context(context, playFilesNames->szFirstFile, playFilesNames->iFirstFileSize, \
 		playFilesNames->szFirstMoovAtomFile, playFilesNames->iFirstMoovAtomOffset, 0);
@@ -3618,8 +3685,9 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 		else if (avContext->nb_programs > 0)
 		{
 			uint32_t n = 0;
+			int64_t best_bitrate = -1;
 			ffmpeg_printf(1, "cAVIdx[%d]: stream with multi programs: num of programs %d\n", cAVIdx, avContext->nb_programs);
-			for (n = 0; n < avContext->nb_programs && (nb_stream_indexes == 0 || stream_index == NULL); n++)
+			for (n = 0; n < avContext->nb_programs; n++)
 			{
 				AVProgram *p = avContext->programs[n];
 				if (p->nb_stream_indexes)
@@ -3636,15 +3704,34 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 					}
 					else
 					{
+						/* the HLS demuxer makes one program per variant of
+						 * the master playlist, in the order of the playlist,
+						 * which need not start with the best one: take the
+						 * program with the highest variant bitrate. Without
+						 * bitrates (e.g. a TS with several programs) this is
+						 * the first program with video of a known width, as
+						 * before. A live HLS stream is not probed (no
+						 * avformat_find_stream_info), so the width of its
+						 * video may still be unknown: with a variant bitrate
+						 * a video stream is enough. Only video that
+						 * isVideoWithEncoding accepts counts: a variant of a
+						 * codec without an encoding, or an audio variant with
+						 * a cover picture, would otherwise displace the
+						 * others. */
+						AVDictionaryEntry *e = av_dict_get(p->metadata, "variant_bitrate", NULL, 0);
+						int64_t bitrate = e ? strtoll(e->value, NULL, 10) : 0;
 						uint32_t m = 0;
+						if (bitrate <= best_bitrate)
+							continue;
 						for (m = 0; m < p->nb_stream_indexes; m++)
 						{
 							AVStream *s = avContext->streams[p->stream_index[m]];
-							if (get_codecpar(s)->codec_type == AVMEDIA_TYPE_VIDEO && get_codecpar(s)->width > 0)
+							if (isVideoWithEncoding(s) && (bitrate > 0 || get_codecpar(s)->width > 0))
 							{
-								ffmpeg_printf(1, "cAVIdx[%d]: PROGRAM ID: %d, width [%d]\n", cAVIdx, (int32_t)p->id, (int32_t)get_codecpar(s)->width);
+								ffmpeg_printf(1, "cAVIdx[%d]: PROGRAM ID: %d, width [%d], bitrate %lld\n", cAVIdx, (int32_t)p->id, (int32_t)get_codecpar(s)->width, (long long)bitrate);
 								stream_index = p->stream_index;
 								nb_stream_indexes = p->nb_stream_indexes;
+								best_bitrate = bitrate;
 								break;
 							}
 						}
@@ -3731,22 +3818,19 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
 			{
 				stream->id = n;
 			}
-			else
+			/* Packets are routed to tracks by stream id. hls.c sets the id to the
+			 * playlist index, so audio and video of one muxed TS variant share it
+			 * and audio packets would be fed to the video track. Make it unique,
+			 * the number given to a stream without an id included. A new id lies
+			 * above the 13 bits of a TS PID and within the 16 bits the track
+			 * lists of the playback API carry. */
+			if (streamIdUsed(avContext, n, stream->id))
 			{
-				/* Packets are routed to tracks by stream id. hls.c sets the id to the
-				 * playlist index, so audio and video of one muxed TS variant share it
-				 * and audio packets would be fed to the video track. Make it unique. */
-				uint32_t j;
-				for (j = 0; j < n; j++)
-				{
-					if (avContext->streams[j]->id == stream->id)
-					{
-						ffmpeg_printf(1, "stream %u: id %d already used by stream %u, using 0x%x\n",
-						              n, stream->id, j, 0x10000 + n);
-						stream->id = 0x10000 + n;
-						break;
-					}
-				}
+				int id = 0x2000 + (int)n;
+				while (streamIdUsed(avContext, n, id))
+					id++;
+				ffmpeg_printf(1, "stream %u: id %d already used, using 0x%x\n", n, stream->id, id);
+				stream->id = id;
 			}
 
 			/* some values in track are unset and therefor copyTrack segfaults.
@@ -4358,6 +4442,8 @@ static int32_t container_ffmpeg_play(Context_t *context)
 		pthread_attr_init(&attr);
 		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
+		/* set before the thread runs, it clears the flag as its last step */
+		hasPlayThreadStarted = 1;
 		if ((error = pthread_create(&PlayThread, &attr, (void *)&FFMPEGThread, context)) != 0)
 		{
 			ffmpeg_printf(10, "Error creating thread, error:%d:%s\n", error, strerror(error));
@@ -4367,7 +4453,6 @@ static int32_t container_ffmpeg_play(Context_t *context)
 		else
 		{
 			ffmpeg_printf(10, "Created thread\n");
-			hasPlayThreadStarted = 1;
 		}
 	}
 	else
@@ -4416,6 +4501,16 @@ static int32_t container_ffmpeg_stop(Context_t *context)
 	}
 
 	hasPlayThreadStarted = 0;
+	container_ffmpeg_release();
+
+	ffmpeg_printf(10, "ret %d\n", ret);
+	return ret;
+}
+
+/* Frees what the player thread worked on. The thread calls this on its way
+ * out, container_ffmpeg_stop() once the thread has ended. */
+static void container_ffmpeg_release(void)
+{
 	terminating = 1;
 
 	getMutex(__FILE__, __FUNCTION__, __LINE__);
@@ -4471,9 +4566,6 @@ static int32_t container_ffmpeg_stop(Context_t *context)
 	ffmpeg_buf_free();
 
 	releaseMutex(__FILE__, __FUNCTION__, __LINE__);
-
-	ffmpeg_printf(10, "ret %d\n", ret);
-	return ret;
 }
 
 static int32_t container_ffmpeg_seek_bytes(off_t pos)
@@ -4658,7 +4750,6 @@ static int32_t container_ffmpeg_switch_audio(Context_t *context, int32_t *arg __
 			}
 		}
 	}
-	releaseMutex(__FILE__, __FUNCTION__, __LINE__);
 
 	/* HLS/DASH pick up the changed discard flags on the next read and fetch the
 	 * new rendition themselves; on a live (non-seekable) stream the seek only
@@ -4667,9 +4758,14 @@ static int32_t container_ffmpeg_switch_audio(Context_t *context, int32_t *arg __
 	 * The new rendition starts at the download position, which is ahead of the
 	 * playback position by everything still buffered in the decoders, so drop
 	 * that buffer: playback jumps forward (closer to live) and the new audio is
-	 * heard at once instead of only when playback reaches its first packet. */
-	if (avContextTab[0] && (isAdaptiveInput(avContextTab[0]) ||
-	    !avContextTab[0]->pb || !(avContextTab[0]->pb->seekable & AVIO_SEEKABLE_NORMAL)))
+	 * heard at once instead of only when playback reaches its first packet.
+	 * Decided before the mutex is released, as the end of playback closes the
+	 * context under it. */
+	int32_t noSeek = avContextTab[0] && (isAdaptiveInput(avContextTab[0]) ||
+	    !avContextTab[0]->pb || !(avContextTab[0]->pb->seekable & AVIO_SEEKABLE_NORMAL));
+	releaseMutex(__FILE__, __FUNCTION__, __LINE__);
+
+	if (noSeek)
 	{
 		ffmpeg_printf(1, "switch audio to track %d without seek (adaptive or live input), clearing output buffers\n", *arg);
 		if (context->output)
