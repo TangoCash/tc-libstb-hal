@@ -1307,18 +1307,21 @@ bool getvideo2(unsigned char *video, int xres, int yres)
 		perror(videosnapshot);
 		return ret;
 	}
-	ssize_t r = read(fd_video, video, xres * yres * 3);
-	if (r)
-	{
-		ret = true;
-	}
+	const size_t want = (size_t) xres * yres * 3;
+	const ssize_t r = read(fd_video, video, want);
 	close(fd_video);
+	if (r <= 0)
+		return ret;
+	/* A short frame is kept with the rest cleared, so that no byte of the
+	   buffer goes on as malloc() left it. */
+	if ((size_t) r < want)
+		memset(video + r, 0, want - (size_t) r);
+	ret = true;
 	return ret;
 }
 static bool swscale(unsigned char *src, unsigned char *dst, int sw, int sh, int dw, int dh, AVPixelFormat sfmt)
 {
 	bool ret = false;
-	int len = 0;
 	struct SwsContext *scale = NULL;
 
 	/* validate parameters to prevent assertion failure in FFmpeg */
@@ -1343,17 +1346,12 @@ static bool swscale(unsigned char *src, unsigned char *dst, int sw, int sh, int 
 	AVFrame *dframe = av_frame_alloc();
 	if (sframe && dframe)
 	{
-		len = av_image_fill_arrays(sframe->data, sframe->linesize, &(src)[0], sfmt, sw, sh, 1);
-		if (len > -1)
-			ret = true;
-
-		if (ret && (len = av_image_fill_arrays(dframe->data, dframe->linesize, &(dst)[0], AV_PIX_FMT_RGB32, dw, dh, 1) < 0))
-			ret = false;
-
-		if (ret && (len = sws_scale(scale, sframe->data, sframe->linesize, 0, sh, dframe->data, dframe->linesize) < 0))
-			ret = false;
-		else
-			ret = true;
+		/* Every step has to succeed, as a failed one leaves dst as it was
+		   handed in. sws_scale() reports a failure as 0 rows up to FFmpeg
+		   4.4 and as a negative code since. */
+		ret = av_image_fill_arrays(sframe->data, sframe->linesize, &(src)[0], sfmt, sw, sh, 1) >= 0
+			&& av_image_fill_arrays(dframe->data, dframe->linesize, &(dst)[0], AV_PIX_FMT_RGB32, dw, dh, 1) >= 0
+			&& sws_scale(scale, sframe->data, sframe->linesize, 0, sh, dframe->data, dframe->linesize) > 0;
 	}
 	else
 	{
@@ -1376,7 +1374,7 @@ static bool swscale(unsigned char *src, unsigned char *dst, int sw, int sh, int 
 		sws_freeContext(scale);
 		scale = NULL;
 	}
-	hal_info_c("%s: %s scale %ix%i to %ix%i ,len %i\n", ret ? " " : "ERROR", __func__, sw, sh, dw, dh, len);
+	hal_info_c("%s: %s scale %ix%i to %ix%i\n", ret ? " " : "ERROR", __func__, sw, sh, dw, dh);
 
 	return ret;
 }
@@ -1501,10 +1499,6 @@ bool cVideo::GetScreenImage(unsigned char *&out_data, int &xres, int &yres, bool
 	if (xres < 1 || yres < 1)
 		get_video = false;
 
-
-	if (!get_video && !get_osd)
-		return false;
-
 	int osd_w = 0;
 	int osd_h = 0;
 	int bits_per_pixel = 0;
@@ -1519,6 +1513,10 @@ bool cVideo::GetScreenImage(unsigned char *&out_data, int &xres, int &yres, bool
 			yres = osd_h;
 		}
 	}
+	/* Neither a video frame nor an OSD of 32 bits: nothing would be written
+	   into the buffer below, and it would go back as malloc() left it. */
+	if (!get_video && !get_osd)
+		return false;
 	/* The grab below is the picture as it is displayed, and the decoded size
 	   of an SD picture is 720 x 576 whatever its shape: a picture of the
 	   video's size takes its width from the aspect the decoder reports (the
@@ -1549,7 +1547,10 @@ bool cVideo::GetScreenImage(unsigned char *&out_data, int &xres, int &yres, bool
 		const int grab_h = 1080; //hd51 video0 is always 1920x1080
 		unsigned char *video_src = (unsigned char *)malloc(grab_w * grab_h * 3);
 		if (video_src == NULL)
+		{
+			free(out_data);
 			return false;
+		}
 		if (getvideo2(video_src, grab_w, grab_h) == false)
 		{
 			free(out_data);
@@ -1577,8 +1578,12 @@ bool cVideo::GetScreenImage(unsigned char *&out_data, int &xres, int &yres, bool
 	{
 		// cleared, so a page the copy below cannot read is transparent
 		osd_data = (unsigned char *)calloc(osd_w * osd_h, 4);
-		if (osd_data)
-			get_osd_buf(osd_data, osd_w, osd_h);
+		if (osd_data == NULL)
+		{
+			free(out_data);
+			return false;
+		}
+		get_osd_buf(osd_data, osd_w, osd_h);
 	}
 
 	if (get_osd && (osd_w != xres || osd_h != yres))

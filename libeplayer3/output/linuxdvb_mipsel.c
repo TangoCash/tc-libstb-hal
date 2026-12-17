@@ -219,7 +219,9 @@ static int sinkWrite(const AudioVideoOut_t *out, const char *encoding)
 	if (out->pts != INVALID_PTS_VALUE)
 		sinkEnd = out->pts + (int64_t)out->len / (2 * sinkChannels) * 90000 / sinkRate;
 	if (sink->write(out->data, out->len) < 0)
+	{
 		linuxdvb_err("PCM sink: write failed\n");
+	}
 	return 1;
 }
 

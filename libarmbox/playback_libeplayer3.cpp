@@ -510,6 +510,11 @@ bool cPlayback::SetSpeed(int speed)
 			SetPosition(init_jump, true);
 			init_jump = -1;
 		}
+		/* A start position comes before the first SetSpeed(); without
+		 * one (neutrino: start position -1) the first jump of the user
+		 * would be taken for it and never done. From now on a position
+		 * is a jump. */
+		first = false;
 
 		if (result != 0)
 		{
@@ -981,6 +986,14 @@ bool cPlayback::GetLastOpenError(int &code, std::string &message)
 	}
 
 	return false;
+}
+
+/* Limit for each of the open and the probe of a stream as a whole, in ms;
+ * 0 = no limit. A single HTTP request has a limit of its own (httpTimeout),
+ * a stop or a zap aborts at once (RequestAbort). Default 20000. */
+void cPlayback::SetOpenTimeout(unsigned int ms)
+{
+	PlaybackHandler.openTimeout = ms;
 }
 
 AVFormatContext *cPlayback::GetAVFormatContext()
