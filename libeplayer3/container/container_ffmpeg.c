@@ -176,7 +176,31 @@ static int64_t seek_target_seconds = 0;
 static int8_t do_seek_target_seconds = 0;
 static int64_t prev_seek_time_sec = -1;
 
+/* Held where seek_target_seconds, do_seek_target_seconds and seekRequests
+ * (the count of the seeks in seconds asked for) are set, and where the
+ * read thread takes all three for a seek. After the seek the read thread
+ * sets the flag under it to whether the count moved, so a seek asked for
+ * in between stays set and is carried out next. Elsewhere the flag is
+ * only tested. */
+static pthread_mutex_t seekMutex = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t seekRequests = 0;
+
+/* ask for a seek to target (AV_TIME_BASE units) */
+static void request_seek_seconds(int64_t target)
+{
+	pthread_mutex_lock(&seekMutex);
+	seek_target_seconds = target;
+	seekRequests++;
+	__atomic_store_n(&do_seek_target_seconds, 1, __ATOMIC_SEQ_CST);
+	pthread_mutex_unlock(&seekMutex);
+}
+
 static int32_t seek_target_flag = 0;
+
+/* An audio switch on an HLS/DASH stream made in pause, where the playback
+ * refuses to seek: set by the switch, taken when playback goes on or a
+ * rewind starts (see container_ffmpeg_pending_audio_switch()). */
+static int32_t switchAudioPending = 0;
 
 static int32_t mutexInitialized = 0;
 
@@ -1517,9 +1541,10 @@ static int64_t calcPts(uint32_t avContextIdx, AVStream *stream, int64_t pts)
  * decoder and the offset onto one continuous output timeline. */
 
 /* Note the playlist of the streams the input brought since the last
- * call, before updateTracksLocked() changes their ids. An id that is not
- * below 0x2000 was moved out of the way of another stream by the demuxer
- * and names no playlist. */
+ * call. The HLS demuxer gives a stream the index of its playlist as id,
+ * and the player leaves that id alone: the track ids it hands out are
+ * kept apart (stream_track_id). An id of 0x2000 or above names no
+ * playlist. */
 static void hlsNotePlaylists(uint32_t cAVIdx)
 {
 	AVFormatContext *avContext = avContextTab[cAVIdx];
@@ -2340,6 +2365,14 @@ static void audio_pts_dejitter_reset(AudioPtsDejitter_t *s)
 	s->avIdx      = 0;
 }
 
+/* FFmpeg before 6.1 names the profiles FF_PROFILE_* only */
+#ifndef AV_PROFILE_AAC_LD
+#define AV_PROFILE_AAC_LD FF_PROFILE_AAC_LD
+#endif
+#ifndef AV_PROFILE_AAC_ELD
+#define AV_PROFILE_AAC_ELD FF_PROFILE_AAC_ELD
+#endif
+
 static int32_t audio_frame_samples(const AVPacket *packet, AVStream *stream, int32_t *sampleRate)
 {
 	static const int32_t adtsSampleRates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
@@ -2626,10 +2659,10 @@ static void FFMPEGThread(Context_t *context)
 			{
 				int64_t currPts = -1;
 				context->playback->Command(context, PLAYBACK_PTS, &currPts);
-				seek_target_seconds = ((double)currPts / 90000.0 + context->playback->Speed) * AV_TIME_BASE;
-				if (seek_target_seconds < 0)
-					seek_target_seconds = AV_TIME_BASE;
-				do_seek_target_seconds = 1;
+				int64_t target = ((double)currPts / 90000.0 + context->playback->Speed) * AV_TIME_BASE;
+				if (target < 0)
+					target = AV_TIME_BASE;
+				request_seek_seconds(target);
 			}
 			showtime = av_gettime() + 300000;   //jump back every 300ms
 		}
@@ -2642,10 +2675,15 @@ static void FFMPEGThread(Context_t *context)
 		{
 			int res = -1;
 			int seeked = 0;
+			pthread_mutex_lock(&seekMutex);
+			int8_t seekSeconds = do_seek_target_seconds;
+			int64_t target = seek_target_seconds;
+			uint32_t requests = seekRequests;
+			pthread_mutex_unlock(&seekMutex);
 			isWaitingForFinish = 0;
-			if (do_seek_target_seconds)
+			if (seekSeconds)
 			{
-				ffmpeg_printf(10, "seek_target_seconds[%" PRId64 "]\n", seek_target_seconds);
+				ffmpeg_printf(10, "seek_target_seconds[%" PRId64 "]\n", target);
 				uint32_t i = 0;
 				for (; i < IPTV_AV_CONTEXT_MAX_NUM; i += 1)
 				{
@@ -2654,13 +2692,13 @@ static void FFMPEGThread(Context_t *context)
 					{
 						if (i == 1)
 						{
-							prev_seek_time_sec = seek_target_seconds;
+							prev_seek_time_sec = target;
 						}
 						if (avContextTab[i]->start_time != AV_NOPTS_VALUE)
 						{
-							seek_target_seconds += avContextTab[i]->start_time;
+							target += avContextTab[i]->start_time;
 						}
-						res = avformat_seek_file(avContextTab[i], -1, INT64_MIN, seek_target_seconds, INT64_MAX, 0);
+						res = avformat_seek_file(avContextTab[i], -1, INT64_MIN, target, INT64_MAX, 0);
 						if (res >= 0)
 						{
 							seeked = 1;
@@ -2682,8 +2720,12 @@ static void FFMPEGThread(Context_t *context)
 					seeked = 1;
 				}
 			}
-			do_seek_target_seconds = 0;
-			do_seek_target_bytes = 0;
+			/* a seek asked for while this one was carried out stays set */
+			pthread_mutex_lock(&seekMutex);
+			int8_t again = seekRequests != requests;
+			__atomic_store_n(&do_seek_target_seconds, again, __ATOMIC_SEQ_CST);
+			__atomic_store_n(&do_seek_target_bytes, 0, __ATOMIC_SEQ_CST);
+			pthread_mutex_unlock(&seekMutex);
 
 			restart_audio_resampling = 1;
 			audio_pts_dejitter_reset(&audioPtsDejitter);
@@ -2721,6 +2763,14 @@ static void FFMPEGThread(Context_t *context)
 #ifdef HAVE_FLV2MPEG4_CONVERTER
 			flv2mpeg4_context_reset(&flv2mpeg4_context);
 #endif
+			if (again)
+			{
+				/* nothing is read at the place this seek went to: the
+				 * seek asked for meanwhile comes first */
+				ffmpeg_printf(10, "seek asked for meanwhile: carried out next\n");
+				releaseMutex(__FILE__, __FUNCTION__, __LINE__);
+				continue;
+			}
 		}
 
 		int ffmpegStatus = 0;
@@ -2782,11 +2832,17 @@ static void FFMPEGThread(Context_t *context)
 			}
 			readStallActiveMs = 0;
 			getMutex(__FILE__, __FUNCTION__, __LINE__);
-			/* a jump while reading (PlaybackSeek, a new stamp): the packet
-			 * is from before it; written after the output's clear, it
-			 * was the first audio there (unbuffered output, which has no
-			 * stamp check of its own) */
-			if (ffmpegStatus == 0 && (context->playback->isSeeking || readStamp != context->playback->stamp))
+			/* a jump the packet predates: one made while reading
+			 * (PlaybackSeek, a new stamp), or a seek asked for and not
+			 * carried out yet, also one asked for before the read, such
+			 * as while the decoders were flushed for the last seek. The
+			 * packet is from the position before it; written after the
+			 * output's clear, it was the first packet there, audio or
+			 * video (unbuffered output, which has no stamp check of its
+			 * own) */
+			if (ffmpegStatus == 0 && (context->playback->isSeeking || readStamp != context->playback->stamp ||
+				__atomic_load_n(&do_seek_target_seconds, __ATOMIC_SEQ_CST) ||
+				__atomic_load_n(&do_seek_target_bytes, __ATOMIC_SEQ_CST)))
 			{
 				wrapped_packet_unref(&packet);
 				releaseMutex(__FILE__, __FUNCTION__, __LINE__);
@@ -3596,8 +3652,7 @@ static void FFMPEGThread(Context_t *context)
 					int64_t tmpLength = 0;
 					if (container_ffmpeg_get_length(context, &tmpLength) == 0 && tmpLength > 0 && get_play_pts() > 0)
 					{
-						seek_target_seconds = 0;
-						do_seek_target_seconds = 1;
+						request_seek_seconds(0);
 						bEndProcess = 0;
 						context->output->Command(context, OUTPUT_CLEAR, NULL);
 						context->output->Command(context, OUTPUT_PLAY, NULL);
@@ -3642,8 +3697,10 @@ static void FFMPEGThread(Context_t *context)
 	hls_timeline_free(hlsTimeline);
 
 	context->playback->isPlaying = 0;
+	pthread_mutex_lock(&seekMutex);
 	seek_target_seconds = 0;
-	do_seek_target_seconds = 0;
+	__atomic_store_n(&do_seek_target_seconds, 0, __ATOMIC_SEQ_CST);
+	pthread_mutex_unlock(&seekMutex);
 	PlaybackDieNow(1);
 
 	if (context && context->playback)
@@ -5876,6 +5933,8 @@ static int32_t container_ffmpeg_play(Context_t *context)
 
 		/* set before the thread runs, it clears the flag as its last step */
 		hasPlayThreadStarted = 1;
+		/* none pending from an earlier playback */
+		__atomic_store_n(&switchAudioPending, 0, __ATOMIC_SEQ_CST);
 		if ((error = pthread_create(&PlayThread, &attr, (void *)&FFMPEGThread, context)) != 0)
 		{
 			ffmpeg_printf(10, "Error creating thread, error:%d:%s\n", error, strerror(error));
@@ -6096,10 +6155,7 @@ static int32_t container_ffmpeg_seek(Context_t *context, int64_t sec, uint8_t ab
 		return cERR_CONTAINER_FFMPEG_NO_ERROR;
 	}
 
-	ffmpeg_printf(10, "iformat->flags 0x%08x\n", avContextTab[0]->iformat->flags);
-
-	seek_target_seconds = sec;
-	do_seek_target_seconds = 1;
+	request_seek_seconds(sec);
 
 	return cERR_CONTAINER_FFMPEG_NO_ERROR;
 }
@@ -6184,31 +6240,109 @@ static int32_t container_ffmpeg_switch_audio(Context_t *context, int32_t *arg __
 		}
 	}
 
-	/* HLS/DASH pick up the changed discard flags on the next read and fetch the
-	 * new rendition themselves; on a live (non-seekable) stream the seek only
-	 * stalls reading until the frontend restarts the stream, which then falls
-	 * back to the automatically chosen track. Seek only where it can work.
-	 * The new rendition starts at the download position, which is ahead of the
-	 * playback position by everything still buffered in the decoders, so drop
-	 * that buffer: playback jumps forward (closer to live) and the new audio is
-	 * heard at once instead of only when playback reaches its first packet.
+	/* HLS/DASH pick up the changed discard flags on the next read (the hls
+	 * demuxer of FFmpeg checks them on every read) and fetch the new rendition
+	 * themselves. It starts at the download position, which is ahead of the
+	 * playback position by everything still buffered in the decoders.
+	 * Live (or otherwise unseekable) input: a seek only stalls reading until the
+	 * frontend restarts the stream, so drop the buffer instead: playback jumps
+	 * forward (closer to live) and the new audio is heard at once.
+	 * Seekable input, VOD HLS/DASH included: seek back to the playback position.
+	 * The reader of a short or fast stream can be far ahead of playback or
+	 * already at its end, where a jump to the download position would skip the
+	 * film or end it.
+	 * HLS input past a discontinuity drops the buffer as well: the sections
+	 * are mapped onto one output timeline, which a seek in FFmpeg does not
+	 * know; it finds no packet at the target and playback stalls.
 	 * Decided before the mutex is released, as the end of playback closes the
 	 * context under it. */
-	int32_t noSeek = avContextTab[0] && (isAdaptiveInput(avContextTab[0]) ||
-	    !avContextTab[0]->pb || !(avContextTab[0]->pb->seekable & AVIO_SEEKABLE_NORMAL));
+	int32_t noSeek = 0;
+	int32_t adaptive = avContextTab[0] && isAdaptiveInput(avContextTab[0]);
+	if (avContextTab[0])
+	{
+		if (adaptive)
+			noSeek = hlsActive || avContextTab[0]->duration <= 0 || (avContextTab[0]->ctx_flags & AVFMTCTX_UNSEEKABLE);
+		else
+			noSeek = !avContextTab[0]->pb || !(avContextTab[0]->pb->seekable & AVIO_SEEKABLE_NORMAL);
+	}
 	releaseMutex(__FILE__, __FUNCTION__, __LINE__);
 
 	if (noSeek)
 	{
-		ffmpeg_printf(1, "switch audio to track %d without seek (adaptive or live input), clearing output buffers\n", *arg);
+		ffmpeg_printf(1, "switch audio to track %d without seek (live, unseekable or past a discontinuity), clearing output buffers\n", *arg);
 		if (context->output)
 			context->output->Command(context, OUTPUT_CLEAR, NULL);
 		return cERR_CONTAINER_FFMPEG_NO_ERROR;
 	}
 
 	/* Hellmaster1024: nothing to do here! */
-	int64_t sec = -3;
-	context->playback->Command(context, PLAYBACK_SEEK, (void *)&sec);
+	/* Step back 1 s on HLS/DASH, 3 s elsewhere. The hls demuxer of FFmpeg
+	 * resumes an audio rendition right at the target, and the video, with
+	 * any audio muxed into it, at the first keyframe at or after the target:
+	 * with keyframes far apart up to that far after it, in the last segment
+	 * possibly not at all. The dash demuxer resumes at the start of the
+	 * segment that holds the target. The short step keeps the audio heard
+	 * twice short. Other demuxers resume at the keyframe at or before the
+	 * target. */
+	int64_t sec = adaptive ? -1 : -3;
+	if (context->playback->Command(context, PLAYBACK_SEEK, (void *)&sec) != 0 && adaptive &&
+		context->playback->isHttp && context->playback->isPlaying && context->playback->isPaused)
+	{
+		/* In pause the playback refuses to seek. Without the seek the new
+		 * audio is heard only after everything buffered before it, and not
+		 * at all if that is the rest of the stream: seek once playback goes
+		 * on. Not for files, local playlists included, which can be started
+		 * in pause and jump to their start position as playback begins;
+		 * not in the trick modes, whose end clears the output anyway. */
+		ffmpeg_printf(1, "switch audio to track %d: seek once playback goes on\n", *arg);
+		__atomic_store_n(&switchAudioPending, 1, __ATOMIC_SEQ_CST);
+	}
+	return cERR_CONTAINER_FFMPEG_NO_ERROR;
+}
+
+/* The seek of an audio switch made in pause (see above). The playback calls
+ * this when it goes on, with *apply set if it goes on from a pause, and when
+ * a rewind starts, with *apply clear. It does so in the thread that asked
+ * for it: a seek asked for after that, such as a jump right after the
+ * continue, comes later and wins. On return *apply is set if a clear of
+ * the output was sent, by the seek or in its place, so that the caller
+ * sends no second one. */
+static int32_t container_ffmpeg_pending_audio_switch(Context_t *context, int32_t *apply)
+{
+	int32_t goOn = apply && *apply;
+
+	if (apply)
+		*apply = 0;
+	if (!__atomic_exchange_n(&switchAudioPending, 0, __ATOMIC_SEQ_CST))
+		return cERR_CONTAINER_FFMPEG_NO_ERROR;
+
+	/* dropped by a rewind, whose end clears the output and whose position
+	 * the seek would undo, and when playback goes on from a trick mode; and
+	 * by a seek queued before the pause, which takes the new track to its
+	 * target */
+	if (!goOn || do_seek_target_seconds || do_seek_target_bytes)
+	{
+		ffmpeg_printf(10, "audio switch made in pause: dropped\n");
+		return cERR_CONTAINER_FFMPEG_NO_ERROR;
+	}
+
+	int32_t ret = 0;
+	if (hlsActive)
+	{
+		/* past a discontinuity a seek stalls playback: clear the output,
+		 * as the switch does there */
+		context->output->Command(context, OUTPUT_CLEAR, NULL);
+		*apply = 1;
+	}
+	else
+	{
+		/* the step back of the switch on HLS/DASH, from the position where
+		 * playback goes on; a seek the playback takes clears the output */
+		int64_t sec = -1;
+		ret = context->playback->Command(context, PLAYBACK_SEEK, (void *)&sec);
+		*apply = ret == 0;
+	}
+	ffmpeg_printf(10, "audio switch made in pause: %s, ret %d\n", hlsActive ? "output cleared" : "seek -1 sec", ret);
 	return cERR_CONTAINER_FFMPEG_NO_ERROR;
 }
 
@@ -6539,6 +6673,11 @@ static int32_t Command(Context_t *context, ContainerCmd_t command, void *argumen
 		case CONTAINER_GET_AVFCONTEXT:
 		{
 			ret = container_ffmpeg_av_context(context, (AVFormatContext *)argument);
+			break;
+		}
+		case CONTAINER_PENDING_AUDIO_SWITCH:
+		{
+			ret = container_ffmpeg_pending_audio_switch(context, (int32_t *)argument);
 			break;
 		}
 		default:

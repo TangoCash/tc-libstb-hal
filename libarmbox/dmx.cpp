@@ -84,11 +84,11 @@ static int dmx_source[MAX_DMX_UNITS] = { 0, 0, 0, 0, 0 };
 static int dmx_source[MAX_DMX_UNITS] = { 0, 0, 0, 0 };
 #endif
 
-char dmxdev[32];
-static char *devname(int adapter, int demux)
+static std::string devname(int adapter, int demux)
 {
-	snprintf(dmxdev, sizeof(dmxdev), "/dev/dvb/adapter%d/demux%d", adapter, demux);
-	return dmxdev;
+	char dev[32];
+	snprintf(dev, sizeof(dev), "/dev/dvb/adapter%d/demux%d", adapter, demux);
+	return dev;
 }
 
 /* map the device numbers. */
@@ -181,10 +181,10 @@ static bool _open(cDemux *thiz, int num, int &fd, int &last_source, DMX_CHANNEL_
 	if (dmx_type != DMX_PSI_CHANNEL)
 		flags |= O_NONBLOCK;
 
-	fd = open(devname(0, devnum), flags);
+	fd = open(devname(0, devnum).c_str(), flags);
 	if (fd < 0)
 	{
-		hal_info_z("%s %s: %m\n", __FUNCTION__, devname(0, devnum));
+		hal_info_z("%s %s: %m\n", __FUNCTION__, devname(0, devnum).c_str());
 		return false;
 	}
 	hal_debug_z("%s #%d pes_type: %s(%d), uBufferSize: %d fd: %d\n",
@@ -196,7 +196,7 @@ static bool _open(cDemux *thiz, int num, int &fd, int &last_source, DMX_CHANNEL_
 	{
 		/* this should not change anything... */
 		int n = DMX_SOURCE_FRONT0 + devnum;
-		hal_info_z("%s: setting %s to source %d\n", __func__, devname(0, devnum), n);
+		hal_info_z("%s: setting %s to source %d\n", __func__, devname(0, devnum).c_str(), n);
 		if (ioctl(fd, DMX_SET_SOURCE, &n) < 0)
 			hal_info_z("%s DMX_SET_SOURCE failed!\n", __func__);
 		else
@@ -615,8 +615,12 @@ void cDemux::removePid(unsigned short Pid)
 		if ((*i).pid == Pid)
 		{
 			hal_debug("removePid: removing demux fd %d pid 0x%04x\n", fd, Pid);
-			if (ioctl(fd, DMX_REMOVE_PID, Pid) < 0)
+			if (ioctl(fd, DMX_REMOVE_PID, &Pid) < 0)
+			{
+				/* the filter still passes the PID, so the list keeps it */
 				hal_info("%s: (DMX_REMOVE_PID, 0x%04hx): %m\n", __func__, Pid);
+				return;
+			}
 			pesfds.erase(i);
 			return; /* TODO: what if the same PID is there multiple times */
 		}
