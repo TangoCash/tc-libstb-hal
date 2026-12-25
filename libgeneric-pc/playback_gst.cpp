@@ -247,8 +247,13 @@ GstBusSyncReply Gst_bus_call(GstBus *bus, GstMessage *msg, gpointer user_data)
 	GstObject *source;
 	source = GST_MESSAGE_SRC(msg);
 
+	// GST_BUS_DROP leaves the message to this handler. A message holds its sender,
+	// so one from the playbin that is not released keeps the whole pipeline.
 	if (!GST_IS_OBJECT(source))
+	{
+		gst_message_unref(msg);
 		return GST_BUS_DROP;
+	}
 
 	switch (GST_MESSAGE_TYPE(msg))
 	{
@@ -401,6 +406,7 @@ GstBusSyncReply Gst_bus_call(GstBus *bus, GstMessage *msg, gpointer user_data)
 				processMpegTsSection(section);
 				gst_mpegts_section_unref(section);
 			}
+			break;
 		}
 		case GST_MESSAGE_STATE_CHANGED:
 		{
@@ -492,6 +498,7 @@ GstBusSyncReply Gst_bus_call(GstBus *bus, GstMessage *msg, gpointer user_data)
 			break;
 	}
 
+	gst_message_unref(msg);
 	return GST_BUS_DROP;
 }
 
@@ -540,11 +547,9 @@ cPlayback::~cPlayback()
 	}
 	pthread_mutex_unlock(&mutex_tag_ist);
 	pthread_mutex_destroy(&mutex_tag_ist);
+	// Shuts GStreamer down as well when hal_gst_global_shutdown() has asked
+	// for it and this was the last player.
 	gstRuntimeRelease();
-	// Note: gst_deinit() intentionally omitted. It tears down all global
-	// GStreamer state and is unsafe when called from a signal handler or
-	// when other threads may still reference GStreamer objects. The OS
-	// reclaims all resources on process exit anyway.
 }
 
 //Used by Fileplay
@@ -1228,13 +1233,23 @@ void cPlayback::GetMetadata(std::vector<std::string> &keys, std::vector<std::str
 			else if (GST_VALUE_HOLDS_DATE_TIME(val))
 			{
 				GstDateTime *dt = (GstDateTime *) g_value_get_boxed(val);
-				keys.push_back(name);
-				values.push_back(gst_date_time_to_iso8601_string(dt));
+				gchar *text = gst_date_time_to_iso8601_string(dt);
+				if (text)
+				{
+					keys.push_back(name);
+					values.push_back(text);
+					g_free(text);
+				}
 			}
 			else if (G_VALUE_HOLDS(val, G_TYPE_DATE))
 			{
-				keys.push_back(name);
-				values.push_back(gst_value_serialize(val));
+				gchar *text = gst_value_serialize(val);
+				if (text)
+				{
+					keys.push_back(name);
+					values.push_back(text);
+					g_free(text);
+				}
 			}
 
 		}
