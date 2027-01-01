@@ -2,12 +2,15 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <linux/dvb/ca.h>
+#include <linux/dvb/frontend.h>
+#include <errno.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <asm/types.h>
 #include <poll.h>
+#include <algorithm>
 #include <list>
 #include <string>
 #include <stdlib.h>
@@ -15,6 +18,9 @@
 #include <unistd.h>
 
 #include <queue>
+
+#include <OpenThreads/ReentrantMutex>
+#include <OpenThreads/ScopedLock>
 
 #include "ca_ci.h"
 #include "hal_debug.h"
@@ -41,6 +47,28 @@ static const char *FILENAME = "[ca_ci]";
 const char ci_path[] = "/dev/ci%d";
 static int last_source = -1;
 #endif
+/* The slots, the inputs in the tsmux and what waits to be sent to a module
+   belong to several threads: the caller of SendCAPMT(), that of each slot and
+   the GUI, which resets a module or answers its menu. For short work only:
+   nobody waits for a module, asks a frontend whether its tuner is there or
+   calls Neutrino while holding it. The inputs and the list of the tuners in
+   /proc are read under it. */
+static OpenThreads::ReentrantMutex slotMutex;
+typedef OpenThreads::ScopedLock<OpenThreads::ReentrantMutex> SlotLock;
+
+/* The frontends that have no tuner behind them, see cCA::askTuners(). Whoever
+   sets an input asks first and then locks: this is what the thread was told
+   that holds the lock. */
+static std::set<int> goneTuners;
+struct InputLock
+{
+	SlotLock lock;
+	explicit InputLock(const std::set<int> &gone) : lock(slotMutex)
+	{
+		goneTuners = gone;
+	}
+};
+
 static bool checkLiveSlot = false;
 static bool CertChecked = false;
 static bool Cert_OK = false;
@@ -102,16 +130,15 @@ bool cCA::checkQueueSize(eDVBCISlot *slot)
 void cCA::write_ci_info(int slot, CaIdVector caids)
 {
 	char buf[255];
-	char mname[200];
-	char fname[20];
+	char mname[256];	/* a module tells the length of its name in one byte */
+	char fname[32];
 	int count, cx, cy, i;
 	snprintf(fname, sizeof(fname), "/tmp/ci-slot%d", slot);
 	ModuleName(CA_SLOT_TYPE_CI, slot, mname);
 	FILE *fd = fopen(fname, "w");
 	if (fd == NULL)
 		return;
-	snprintf(buf, sizeof(buf), "%s\n", mname);
-	fputs(buf, fd);
+	fprintf(fd, "%s\n", mname);
 	if (caids.size() > 40)
 		count = 40;
 	else
@@ -129,7 +156,7 @@ void cCA::write_ci_info(int slot, CaIdVector caids)
 
 void cCA::del_ci_info(int slot)
 {
-	char fname[20];
+	char fname[32];
 	snprintf(fname, sizeof(fname), "/tmp/ci-slot%d", slot);
 	if (access(fname, F_OK) == 0)
 		remove(fname);
@@ -260,7 +287,8 @@ static bool transmitData(eDVBCISlot *slot, unsigned char *d, int len)
 		printf("%02x ", d[i]);
 #endif
 	printf("\n");
-	slot->sendqueue.push(queueData(d, len));
+	SlotLock lock(slotMutex);
+	slot->sendqueue.push_back(queueData(d, len));
 #endif
 	return true;
 }
@@ -461,6 +489,7 @@ bool cCA::ModulePresent(enum CA_SLOT_TYPE, uint32_t slot)
 
 int cCA::GetCAIDS(CaIdVector &Caids)
 {
+	SlotLock lock(slotMutex);
 	std::list<eDVBCISlot *>::iterator it;
 	for (it = slot_data.begin(); it != slot_data.end(); ++it)
 	{
@@ -599,6 +628,7 @@ SlotIt cCA::FindFreeSlot(u64 TP, u8 source, u16 SID, ca_map_t camap, u8 scramble
 				{
 					SendNullPMT((eDVBCISlot *)(*it));
 					(*it)->SidBlackListed = true;
+					(*it)->capmts.clear();
 					for (int j = 0; j < CI_MAX_MULTI; j++)
 						(*it)->SID[j] = 0;
 					(*it)->TP = 0;
@@ -647,12 +677,95 @@ static int capmtListPos(const unsigned char *cabuf)
 	return 4 + (cabuf[3] & 0x7F);
 }
 
-/* erstmal den capmt wie er von Neutrino kommt in den Slot puffern */
+/* ca_pmt_list_management: the only program, or one more */
+enum { CAPMT_ONLY = 0x03, CAPMT_ADD = 0x04 };
+
+/* the program_number of a CA PMT, behind ca_pmt_list_management */
+static u16 capmtProgram(const unsigned char *cabuf)
+{
+	int pos = capmtListPos(cabuf);
+	return (cabuf[pos + 1] << 8) | cabuf[pos + 2];
+}
+
+/* Take the CA PMT of a channel out of the queue. If it was to start the list
+   of the module, the next one does. */
+static bool dropCaPMT(eDVBCISlot *slot, u16 SID)
+{
+	for (u32 i = 0; i < slot->capmts.size(); i++)
+	{
+		if (capmtProgram(&slot->capmts[i][0]) != SID)
+			continue;
+		bool first = slot->capmts[i][capmtListPos(&slot->capmts[i][0])] == CAPMT_ONLY;
+		slot->capmts.erase(slot->capmts.begin() + i);
+		if (first && slot->capmts.empty())
+			slot->firstCapmt = true;
+		else if (first)
+			slot->capmts[0][capmtListPos(&slot->capmts[0][0])] = CAPMT_ONLY;
+		return true;
+	}
+	return false;
+}
+
+/* A channel that is over before the module of several channels was told of it
+   takes no place there. */
+static void takeBack(eDVBCISlot *slot, u16 SID)
+{
+	if (!slot->multi || !dropCaPMT(slot, SID))
+		return;
+	for (int j = 0; j < CI_MAX_MULTI; j++)
+	{
+		if (slot->SID[j] != SID)
+			continue;
+		slot->SID[j] = 0;
+		slot->recordUse[j] = false;
+		slot->liveUse[j] = false;
+	}
+}
+
+/* A module that gets a list of its own forgets what it was told before, so
+   what has not been sent yet is not needed any more. A module that may serve
+   one channel only gets the last of those that wait: of several it could keep
+   the first and drop a recording it has served until now. */
+static void queueCaPMT(eDVBCISlot *slot, const unsigned char *cabuf, u32 calen, unsigned char list)
+{
+	u32 pos = capmtListPos(cabuf);
+	if (pos + 2 >= calen)
+		return;
+	if (slot->multi)
+		dropCaPMT(slot, capmtProgram(cabuf));
+	if (slot->firstCapmt && (!slot->multi || slot->capmts.empty()))
+		list = CAPMT_ONLY;
+	if (!slot->multi || list == CAPMT_ONLY)
+		slot->capmts.clear();
+	slot->capmts.push_back(std::vector<unsigned char>(cabuf, cabuf + calen));
+	slot->capmts.back()[pos] = list;
+}
+
+#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+static bool lostTuner(int number);
+static bool readsModule(int number, int slot);
+#endif
+
+/* Whatever is asked for next is new to the slot. */
+static void forgetServices(eDVBCISlot *slot)
+{
+	slot->routed = false;
+	slot->capmts.clear();
+	slot->firstCapmt = true;
+	slot->ci_use_count = 0;
+	for (int j = 0; j < CI_MAX_MULTI; j++)
+	{
+		slot->SID[j] = 0;
+		slot->recordUse[j] = false;
+		slot->liveUse[j] = false;
+	}
+}
+
+/* put the CA PMT into the queue of a slot, its thread sends it */
 bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, u32 calen, const unsigned char * /*rawpmt*/, u32 /*rawlen*/, enum CA_SLOT_TYPE /*SlotType*/, unsigned char scrambled, ca_map_t cm, int mode, bool enabled)
 {
 	u16 SID = (u16)(tpid & 0xFFFF);
 	u64 TP = tpid >> 16;
-	u32 i = 0;
 	bool sid_found = false;
 	bool recordUse_found = false;
 	printf("%s -> %s\n", FILENAME, __func__);
@@ -670,6 +783,7 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 #endif
 	if (scrambled && !enabled)
 	{
+		SlotLock lock(slotMutex);
 		if (mode)
 		{
 			if (StopRecordCI(TP, SID, source, calen))
@@ -680,10 +794,42 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 			if (StopLiveCI(TP, SID, source, calen))
 				printf("Live CI set free\n");
 		}
+		/* with a mask a recording, a stream or the PiP goes on with it */
+		if (!camask)
+		{
+			for (SlotIt it = slot_data.begin(); it != slot_data.end(); ++it)
+			{
+				if ((*it)->TP == TP && (*it)->source == source)
+					takeBack(*it, SID);
+			}
+		}
 	}
 
 	if (calen == 0)
 		return true;
+	InputLock lock(askTuners(source));
+#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+	/* With every channel that starts the caller sends those it has again,
+	   also one whose tuner is gone. That one would take the module away. */
+	if (lostTuner(source))
+	{
+		printf("%s frontend %d has lost its tuner, no ci for it\n", FILENAME, source);
+		return true;
+	}
+	/* What a slot holds is over when its tuner is at another transponder now
+	   or gone, or when the input of that tuner does not read the module any
+	   more. The program behind a vtuner sets it back when it ends. */
+	for (SlotIt it = slot_data.begin(); it != slot_data.end(); ++it)
+	{
+		bool over;
+		if ((*it)->source == source)
+			over = (*it)->TP != TP || ((*it)->routed && !readsModule(source, (*it)->slot));
+		else
+			over = (*it)->ci_use_count > 0 && lostTuner((*it)->source);
+		if (over)
+			forgetServices(*it);
+	}
+#endif
 	SlotIt It = FindFreeSlot(TP, source, SID, cm, scrambled);
 
 	if (It != slot_data.end())
@@ -710,10 +856,9 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 				else
 				{
 					SendNullPMT((eDVBCISlot *)(*It2));
+					forgetServices(*It2);
 					(*It2)->scrambled = 0;
 					(*It2)->TP = 0;
-					for (int j = 0; j < CI_MAX_MULTI; j++)
-						(*It2)->SID[j] = 0;
 				}
 			}
 		}
@@ -724,16 +869,11 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 				sid_found = true;
 		}
 
-		if ((*It)->multi && (*It)->TP == TP && (*It)->source == source && !sid_found && (*It)->ci_use_count < CI_MAX_MULTI)
+		if ((*It)->multi && (*It)->TP == TP && (*It)->source == source && !sid_found && (*It)->ci_use_count > 0 && (*It)->ci_use_count < CI_MAX_MULTI)
 		{
 			(*It)->SID[(*It)->ci_use_count] = SID;
 			(*It)->ci_use_count++;
-
-			(*It)->pmtlen = calen;
-			for (i = 0; i < calen; i++)
-				(*It)->pmtdata[i] = cabuf[i];
-			(*It)->pmtdata[capmtListPos(cabuf)] = 0x04; // CAPMT_ADD
-			(*It)->newCapmt = true;
+			queueCaPMT(*It, cabuf, calen, CAPMT_ADD);
 		}
 
 		else if ((*It)->TP != TP || !sid_found || (*It)->source != source)
@@ -757,24 +897,16 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
 			if (!checkLiveSlot && mode && (*It)->source != source)
 				setInputSource((eDVBCISlot *)(*It), false);
+			(*It)->routed = false;
 #endif
 			(*It)->source = source;
-			(*It)->pmtlen = calen;
-			for (i = 0; i < calen; i++)
-				(*It)->pmtdata[i] = cabuf[i];
 			/* The caller counts the channels of all tuners and asks for
 			   an add as soon as something records. The module then keeps
 			   the service it had and leaves the new one scrambled: this
 			   one replaces it, unless that one may still be needed. */
-			if (!in_use || (*It)->firstCapmt)
-				(*It)->pmtdata[capmtListPos(cabuf)] = 0x03; // CAPMT_ONLY
-			(*It)->newCapmt = true;
+			queueCaPMT(*It, cabuf, calen, in_use ? cabuf[capmtListPos(cabuf)] : (unsigned char)CAPMT_ONLY);
 		}
 
-#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
-		if ((*It)->newCapmt)
-			extractPids((eDVBCISlot *)(*It));
-#endif
 		if ((*It)->scrambled && !(*It)->SidBlackListed)
 		{
 			for (int j = 0; j < CI_MAX_MULTI; j++)
@@ -793,7 +925,7 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 			}
 		}
 
-		if (!(*It)->newCapmt && (*It)->ccmgr_ready && (*It)->hasCCManager && (*It)->scrambled && !(*It)->SidBlackListed)
+		if ((*It)->capmts.empty() && (*It)->ccmgr_ready && (*It)->hasCCManager && (*It)->scrambled && !(*It)->SidBlackListed)
 			(*It)->ccmgrSession->resendKey((eDVBCISlot *)(*It));
 
 	}
@@ -801,24 +933,35 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 	{
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
 		std::list<eDVBCISlot *>::iterator it;
-		recordUse_found = false;
+		/* Another channel of this transponder may still need the module:
+		   live TV, a recording or a stream. A free channel passes through
+		   it unchanged, so the module keeps the input. */
+		bool serving = false;
 		for (it = slot_data.begin(); it != slot_data.end(); ++it)
 		{
-			if ((*it)->source == source)
+			bool recording = false;
+			bool in_use = false;
+			for (int j = 0; j < CI_MAX_MULTI; j++)
 			{
-				for (int j = 0; j < CI_MAX_MULTI; j++)
-				{
-					if ((*it)->recordUse[j])
-						recordUse_found = true;
-				}
-				if (!recordUse_found && (*it)->init)
-				{
-					setInputSource((eDVBCISlot *)(*it), false);
-				}
+				if ((*it)->recordUse[j])
+					recording = true;
+				if ((*it)->SID[j])
+					in_use = true;
 			}
+			if ((*it)->source == source && (recording || (in_use && (*it)->TP == TP)))
+				serving = true;
 			if (!(*it)->init)
 				last_source = (int)source;
 		}
+		for (it = slot_data.begin(); it != slot_data.end() && !serving; ++it)
+		{
+			if ((*it)->source == source && (*it)->init)
+			{
+				setInputSource((eDVBCISlot *)(*it), false);
+				forgetServices(*it);
+			}
+		}
+		releaseInputs();
 #endif
 		printf("No free ci-slot\n");
 	}
@@ -841,16 +984,19 @@ bool cCA::SendCAPMT(u64 tpid, u8 source, u8 camask, const unsigned char *cabuf, 
 }
 
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
-void cCA::extractPids(eDVBCISlot *slot)
+/* Those of an earlier CA PMT stay until the descrambler has them, unless the
+   module starts a list of its own with this one. */
+void cCA::extractPids(eDVBCISlot *slot, const std::vector<unsigned char> &capmt)
 {
 	u32 prg_info_len;
 	u32 es_info_len = 0;
 	u16 pid;
-	u8 *data = slot->pmtdata;
-	u32 len = slot->pmtlen;
+	const u8 *data = &capmt[0];
+	u32 len = capmt.size();
 	int pos = 3;
 
-	slot->pids.clear();
+	if (!slot->newPids || data[capmtListPos(data)] == CAPMT_ONLY)
+		slot->pids.clear();
 
 	if (!(data[pos] & 0x80))
 		pos += 5;
@@ -864,7 +1010,8 @@ void cCA::extractPids(eDVBCISlot *slot)
 	{
 		pid = (data[i + 1] << 8 | data[i + 2]) & 0x1FFF;
 		es_info_len = ((data[i + 3] << 8) | data[i + 4]) & 0xfff;
-		slot->pids.push_back(pid);
+		if (std::find(slot->pids.begin(), slot->pids.end(), pid) == slot->pids.end())
+			slot->pids.push_back(pid);
 	}
 
 	if (slot->pids.size())
@@ -878,53 +1025,75 @@ void cCA::extractPids(eDVBCISlot *slot)
 }
 #endif
 
+/* what vtunerNumber() says about a frontend that is not a vtuner */
+enum { NIM_UNKNOWN = -3, NIM_NONE = -2, NIM_OF_BOX = -1 };
+
 /*
- * A frontend fed through a vtuner device (named "remote tuner <n>" by
- * neutrino's tuner sharing) has no tuner input of its own in the tsmux:
- * its stream reaches the CI as VTUNER<n>. Returns that name if the
- * frontend is such a vtuner and the CI slot offers it, else "".
+ * The number of the vtuner device that feeds a frontend: neutrino's tuner
+ * sharing calls its socket "remote tuner <n>". NIM_OF_BOX if the frontend
+ * belongs to a socket with another name, NIM_NONE if to none of them or to
+ * one that is called a VTUNER without a number we know. Where the driver
+ * does not tell the frontend of a socket, the socket has its own number;
+ * only a vtuner is taken from that, everything else is NIM_UNKNOWN.
  */
-static std::string vtunerSource(int slot, int frontend)
+static int vtunerNumber(int frontend)
 {
-	std::string ret;
+	int ret = NIM_UNKNOWN;
 	FILE *f = fopen("/proc/bus/nim_sockets", "r");
 	if (!f)
 		return ret;
 	char line[256];
 	int socket_no = -1, dev = -1, vtuner = -1;
-	bool done = false;
-	while (!done)
+	bool unnumbered = false;
+	bool eof = false;
+	while (!eof && ret < 0)
 	{
-		bool eof = !fgets(line, sizeof(line), f);
-		int n;
+		eof = !fgets(line, sizeof(line), f);
+		int n = -1;
 		if (eof || sscanf(line, "NIM Socket %d:", &n) == 1)
 		{
 			/* end of the previous socket's block */
-			if (vtuner >= 0 && (dev >= 0 ? dev : socket_no) == frontend)
-				done = true;
-			else
-			{
-				socket_no = n;
-				dev = vtuner = -1;
-			}
-			if (eof)
-				break;
+			bool same = (dev >= 0 ? dev : socket_no) == frontend;
+			if (same && vtuner >= 0)
+				ret = vtuner;
+			else if (same && unnumbered)
+				ret = NIM_NONE;
+			else if (dev == frontend)
+				ret = NIM_OF_BOX;
+			socket_no = n;
+			dev = vtuner = -1;
+			unnumbered = false;
 			continue;
 		}
 		int v;
 		if (sscanf(line, " Name: remote tuner %d", &v) == 1)
 			vtuner = v;
-		sscanf(line, " Frontend_Device: %d", &dev);
+		else if (strstr(line, "Name:") && strstr(line, "VTUNER"))
+			unnumbered = true;
+		if (sscanf(line, " Frontend_Device: %d", &dev) == 1 && ret == NIM_UNKNOWN)
+			ret = NIM_NONE;
 	}
 	fclose(f);
-	if (!done)
+	return ret;
+}
+
+/*
+ * The stream of a vtuner has no letter in the tsmux like that of a tuner of
+ * the box, it reaches the CI as VTUNER<n>. Returns that name if the frontend
+ * is a vtuner and the CI slot offers it, else "".
+ */
+static std::string vtunerSource(int slot, int frontend)
+{
+	std::string ret;
+	int vtuner = vtunerNumber(frontend);
+	if (vtuner < 0)
 		return ret;
 
 	/* room for "VTUNER" and any int */
 	char name[sizeof("VTUNER") + 11], buf[64], choices[256] = "";
 	snprintf(name, sizeof(name), "VTUNER%d", vtuner);
 	snprintf(buf, sizeof(buf), "/proc/stb/tsmux/ci%d_input_choices", slot);
-	f = fopen(buf, "r");
+	FILE *f = fopen(buf, "r");
 	if (!f)
 		return ret;
 	if (!fgets(choices, sizeof(choices), f))
@@ -1042,6 +1211,17 @@ void cCA::setSource(eDVBCISlot *slot)
 }
 
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+/* the inputs in /proc/stb/tsmux, one for each tuner: those of the box, which
+   are set at the start, and as many as there can be with vtuners */
+#define TSMUX_INPUTS_MAX 24	/* tuner A to X */
+#if BOXMODEL_VUULTIMO4K
+#define TSMUX_INPUTS 24		/* tuner A to X */
+#elif BOXMODEL_VUSOLO4K || BOXMODEL_VUDUO4K || BOXMODEL_VUDUO4KSE || BOXMODEL_VUUNO4KSE || BOXMODEL_VUUNO4K
+#define TSMUX_INPUTS 16		/* tuner A to P */
+#else
+#define TSMUX_INPUTS 4		/* tuner A to D */
+#endif
+
 static std::string getTunerLetter(int number)
 {
 	return std::string(1, char(65 + number));
@@ -1062,39 +1242,130 @@ static bool muxValueStarts(const char *name, int number, const char *tail, const
 	return strncmp(value, with, strlen(with)) == 0;
 }
 
-/* The input of a tuner that is gone (a vtuner whose program was killed) while
-   it or a module still points to the other: writing to it is an oops in the
-   hd51 driver. The next vtuner on that frontend puts both back. */
+/* Only a vtuner can go, when the program that feeds it ends. The node of its
+   frontend stays as long as another program has that open; the driver answers
+   ENODEV then. It is not asked about a tuner of the box, nor when it does not
+   tell which ones these are. */
+static bool frontendGone(int number)
+{
+	char buf[64];
+	struct dvb_frontend_info info;
+
+	snprintf(buf, sizeof(buf), "/dev/dvb/adapter0/frontend%d", number);
+	if (access(buf, F_OK) != 0)
+		return true;
+	int nim = vtunerNumber(number);
+	if (nim == NIM_OF_BOX || nim == NIM_UNKNOWN)
+		return false;
+	int fd = open(buf, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0)
+		return errno == ENOENT || errno == ENODEV || errno == ENXIO;
+	bool gone = ioctl(fd, FE_GET_INFO, &info) < 0 && errno == ENODEV;
+	close(fd);
+	return gone;
+}
+
+/* The frontend was a vtuner and has no tuner behind it now. */
+static bool lostTuner(int number)
+{
+	if (!goneTuners.count(number))
+		return false;
+	int vtuner = vtunerNumber(number);
+	return vtuner != NIM_OF_BOX && vtuner != NIM_UNKNOWN;
+}
+
+/* the input points to a module, or a module to a vtuner that may be this one */
+static bool tiedInput(int number)
+{
+	bool tied = muxValueStarts("input", number, "", "CI");
+	for (int i = 0; i < 4 && !tied; i++)
+		tied = muxValueStarts("ci", i, "_input", "VTUNER");
+	return tied;
+}
+
+/* The input of a tuner that is gone while it or a module still points to the
+   other: writing to it is an oops in the hd51 driver. Both are written anew
+   when a module is next used on that frontend, once a tuner is there again. */
 static bool orphanedInput(int number)
+{
+	return goneTuners.count(number) && tiedInput(number);
+}
+
+/* the input of the tuner comes out of the module in this slot */
+static bool readsModule(int number, int slot)
+{
+	char ci[16];
+
+	snprintf(ci, sizeof(ci), "CI%d", slot);
+	return muxValueStarts("input", number, "", ci);
+}
+
+/* the input comes out of a module in another slot than this one */
+static bool otherModule(int number, int slot)
+{
+	return muxValueStarts("input", number, "", "CI") && !readsModule(number, slot);
+}
+
+/* Asks about the tuner that is going to be used, those the modules have and
+   those whose input is tied to one. The answer may take its time, and when the
+   driver is just taking a frontend away it may not come at all: this is for a
+   thread that does not hold the lock. */
+std::set<int> cCA::askTuners(int number)
+{
+	std::set<int> ask, gone;
+	ask.insert(number);
+	slotMutex.lock();
+	for (SlotIt it = slot_data.begin(); it != slot_data.end(); ++it)
+	{
+		if ((*it)->ci_use_count > 0)
+			ask.insert((*it)->source);
+	}
+	slotMutex.unlock();
+	for (int i = 0; i < TSMUX_INPUTS_MAX; i++)
+	{
+		if ((ask.count(i) || tiedInput(i)) && frontendGone(i))
+			gone.insert(i);
+	}
+	return gone;
+}
+
+/* the stream of the tuner itself, past the modules */
+static bool resetInput(int number)
 {
 	char buf[64];
 
-	snprintf(buf, sizeof(buf), "/dev/dvb/adapter0/frontend%d", number);
-	if (access(buf, F_OK) == 0)
+	snprintf(buf, sizeof(buf), "/proc/stb/tsmux/input%d", number);
+	FILE *input = fopen(buf, "wb");
+	if (!input)
 		return false;
-	if (muxValueStarts("input", number, "", "CI"))
-		return true;
-	for (int i = 0; i < 4; i++)
-		if (muxValueStarts("ci", i, "_input", "VTUNER"))
-			return true;
-	return false;
+	printf("set input%d to tuner %s\n", number, getTunerLetter(number).c_str());
+	fprintf(input, "%s", getTunerLetter(number).c_str());
+	fclose(input);
+	return true;
+}
+
+/* A module has the stream of one tuner. The input of any other tuner that
+   still points to it is set back: its channels would stay dark, and a scan or
+   a stream from that tuner would get the transponder of the other one. */
+void cCA::releaseInputs()
+{
+	for (int number = 0; number < TSMUX_INPUTS_MAX; number++)
+	{
+		if (!muxValueStarts("input", number, "", "CI"))
+			continue;
+		bool used = false;
+		for (SlotIt it = slot_data.begin(); it != slot_data.end() && !used; ++it)
+			used = (*it)->camIsReady && (*it)->source == number && !otherModule(number, (*it)->slot);
+		if (!used && !orphanedInput(number))
+			resetInput(number);
+	}
 }
 
 void cCA::setInputs()
 {
-	char input[64];
 	char choices[64];
-	FILE *fd = 0;
 
-#if BOXMODEL_VUULTIMO4K
-	for (int number = 0; number < 24; number++) // tuner A to X, input 0 to 23
-#else
-#if BOXMODEL_VUSOLO4K || BOXMODEL_VUDUO4K || BOXMODEL_VUDUO4KSE || BOXMODEL_VUUNO4KSE || BOXMODEL_VUUNO4K
-	for (int number = 0; number < 16; number++) // tuner A to P, input 0 to 15
-#else
-	for (int number = 0; number < 4; number++) // tuner A to D, input 0 to 3
-#endif
-#endif
+	for (int number = 0; number < TSMUX_INPUTS; number++)
 	{
 		snprintf(choices, 64, "/proc/stb/tsmux/input%d_choices", number);
 		if (access(choices, R_OK) < 0)
@@ -1108,130 +1379,64 @@ void cCA::setInputs()
 			printf("input%d: its tuner is gone, not touched\n", number);
 			continue;
 		}
-		snprintf(input, 64, "/proc/stb/tsmux/input%d", number);
-		fd = fopen(input, "wb");
-		if (fd)
-		{
-			printf("set input%d to tuner %s\n", number, getTunerLetter(number).c_str());
-			fprintf(fd, "%s", getTunerLetter(number).c_str());
-			fclose(fd);
-		}
-		else
-		{
+		if (!resetInput(number))
 			printf("no input%d\n", number);
-		}
 	}
+	releaseInputs();
 }
 
 void cCA::setInputSource(eDVBCISlot *slot, bool ci)
 {
 	char buf[64];
 	printf("%s set input%d to %s%d\n", FILENAME, slot->source, ci ? "ci" : "tuner", ci ? slot->slot : slot->source);
-	if (orphanedInput(slot->source))
+	if (orphanedInput(slot->source) || (!ci && otherModule(slot->source, slot->slot)))
 		return;
+	if (!ci)
+	{
+		resetInput(slot->source);
+		return;
+	}
 	snprintf(buf, 64, "/proc/stb/tsmux/input%d", slot->source);
 	FILE *input = fopen(buf, "wb");
 
 	if (input > (void *)0)
 	{
-		if (ci)
+		switch (slot->slot)
 		{
-			switch (slot->slot)
-			{
-				case 0:
-					fprintf(input, "CI0");
-					break;
-				case 1:
-					fprintf(input, "CI1");
-					break;
-			}
-		}
-		else
-		{
-			switch (slot->source)
-			{
-				case TUNER_A:
-					fprintf(input, "A");
-					break;
-				case TUNER_B:
-					fprintf(input, "B");
-					break;
-				case TUNER_C:
-					fprintf(input, "C");
-					break;
-				case TUNER_D:
-					fprintf(input, "D");
-					break;
-#if BOXMODEL_VUSOLO4K || BOXMODEL_VUDUO4K || BOXMODEL_VUDUO4KSE || BOXMODEL_VUULTIMO4K || BOXMODEL_VUUNO4KSE || BOXMODEL_VUUNO4K
-				case TUNER_E:
-					fprintf(input, "E");
-					break;
-				case TUNER_F:
-					fprintf(input, "F");
-					break;
-				case TUNER_G:
-					fprintf(input, "G");
-					break;
-				case TUNER_H:
-					fprintf(input, "H");
-					break;
-				case TUNER_I:
-					fprintf(input, "I");
-					break;
-				case TUNER_J:
-					fprintf(input, "J");
-					break;
-				case TUNER_K:
-					fprintf(input, "K");
-					break;
-				case TUNER_L:
-					fprintf(input, "L");
-					break;
-				case TUNER_M:
-					fprintf(input, "M");
-					break;
-				case TUNER_N:
-					fprintf(input, "N");
-					break;
-				case TUNER_O:
-					fprintf(input, "O");
-					break;
-				case TUNER_P:
-					fprintf(input, "P");
-					break;
-#if BOXMODEL_VUULTIMO4K
-				case TUNER_Q:
-					fprintf(input, "Q");
-					break;
-				case TUNER_R:
-					fprintf(input, "R");
-					break;
-				case TUNER_S:
-					fprintf(input, "S");
-					break;
-				case TUNER_T:
-					fprintf(input, "T");
-					break;
-				case TUNER_U:
-					fprintf(input, "U");
-					break;
-				case TUNER_V:
-					fprintf(input, "V");
-					break;
-				case TUNER_W:
-					fprintf(input, "W");
-					break;
-				case TUNER_X:
-					fprintf(input, "X");
-					break;
-#endif
-#endif
-			}
+			case 0:
+				fprintf(input, "CI0");
+				break;
+			case 1:
+				fprintf(input, "CI1");
+				break;
 		}
 		fclose(input);
 	}
 }
+#else
+std::set<int> cCA::askTuners(int)
+{
+	return std::set<int>();
+}
 #endif
+
+/* The stream of the slot's tuner goes to its module, and that tuner gets what
+   comes out of it. */
+void cCA::setRoute(eDVBCISlot *slot)
+{
+#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+	releaseInputs();
+	slot->routed = false;
+	if (lostTuner(slot->source))
+	{
+		printf("%s frontend %d has lost its tuner, ci%d not set to it\n", FILENAME, slot->source, slot->slot);
+		return;
+	}
+	setInputSource(slot, true);
+	slot->routed = readsModule(slot->source, slot->slot);
+#endif
+	setSource(slot);
+}
 
 cCA::cCA(int Slots)
 {
@@ -1241,7 +1446,10 @@ cCA::cCA(int Slots)
 	zapitReady = false;
 	num_slots = Slots;
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
-	setInputs();
+	{
+		InputLock lock(askTuners());
+		setInputs();
+	}
 #endif
 
 	for (int i = 0; i < Slots; i++)
@@ -1267,7 +1475,6 @@ cCA::cCA(int Slots)
 		slot->mmiOpened = false;
 
 		slot->newPids = false;
-		slot->newCapmt = false;
 		slot->multi = false;
 		for (int j = 0; j < CI_MAX_MULTI; j++)
 		{
@@ -1277,10 +1484,8 @@ cCA::cCA(int Slots)
 		}
 		slot->TP = 0;
 		slot->ci_use_count = 0;
-		slot->pmtlen = 0;
 		slot->source = TUNER_A;
 		slot->camask = 0;
-		memset(slot->pmtdata, 0, sizeof(slot->pmtdata));
 
 		slot->DataLast = false;
 		slot->DataRCV = false;
@@ -1292,6 +1497,8 @@ cCA::cCA(int Slots)
 
 		slot->private_data = NULL;
 
+		/* of a module that was there when the program ended */
+		del_ci_info(i);
 		slot_data.push_back(slot);
 
 		sprintf(slot->ci_dev, ci_path, i);
@@ -1311,6 +1518,62 @@ cCA::cCA(int Slots)
 			}
 		}
 	}
+}
+
+/* What the slot knows about its module and the channels in there is over. */
+void cCA::clearSlot(eDVBCISlot *slot)
+{
+	InputLock lock(askTuners());
+	slot->camIsReady = false;
+#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+	last_source = (int)slot->source;
+	releaseInputs();
+#endif
+	if (slot->hasCCManager)
+		slot->ccmgrSession->ci_ccmgr_doClose(slot);
+	eDVBCISession::deleteSessions(slot);
+	slot->mmiSession = NULL;
+	slot->hasMMIManager = false;
+	slot->hasCAManager = false;
+	slot->hasCCManager = false;
+	slot->ccmgr_ready = false;
+	slot->hasDateTime = false;
+	slot->hasAppManager = false;
+	slot->mmiOpened = false;
+	slot->init = false;
+
+	slot->DataLast = false;
+	slot->DataRCV = false;
+	slot->SidBlackListed = false;
+	slot->bsids.clear();
+
+	slot->counter = 0;
+	slot->pollConnection = false;
+	sprintf(slot->name, "unknown module %d", slot->slot);
+	slot->cam_caids.clear();
+
+	slot->newPids = false;
+	slot->capmts.clear();
+	slot->routed = false;
+	slot->multi = false;
+	for (int j = 0; j < CI_MAX_MULTI; j++)
+	{
+		slot->SID[j] = 0;
+		slot->recordUse[j] = false;
+		slot->liveUse[j] = false;
+	}
+	slot->TP = 0;
+	slot->ci_use_count = 0;
+	slot->source = TUNER_A;
+	slot->camask = 0;
+
+	while (slot->sendqueue.size())
+	{
+		free(slot->sendqueue.front().data);
+		slot->sendqueue.pop_front();
+	}
+	/* delete ci info file */
+	del_ci_info(slot->slot);
 }
 
 void cCA::ModuleReset(enum CA_SLOT_TYPE, uint32_t slot)
@@ -1335,65 +1598,17 @@ void cCA::ModuleReset(enum CA_SLOT_TYPE, uint32_t slot)
 		 * thread to park in slot_pollthread(), but nothing confirms that
 		 * the slot thread has left the message it was handling. A CI+
 		 * authentication still running then works on the session data
-		 * and element buffers that ci_ccmgr_doClose() frees below, and on
-		 * sessions whose table entries deleteSessions() clears. The
-		 * teardown belongs in the slot thread: request the reset, let
-		 * slot_pollthread() close the sessions between two messages, and
-		 * wait for that. A handshake on the status alone does not do,
-		 * ci_inserted() and ci_removed() set it as well. Until then
-		 * ci_ccmgr_doClose() leaves the device key and the certificate
-		 * context allocated. */
+		 * and element buffers that ci_ccmgr_doClose() frees in
+		 * clearSlot(), and on sessions whose table entries
+		 * deleteSessions() clears. The teardown belongs in the slot
+		 * thread: request the reset, let slot_pollthread() close the
+		 * sessions between two messages, and wait for that. A handshake
+		 * on the status alone does not do, ci_inserted() and
+		 * ci_removed() set it as well. Until then ci_ccmgr_doClose()
+		 * leaves the device key and the certificate context allocated. */
 		(*it)->status = eStatusReset;
 		usleep(200000);
-#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
-		last_source = (int)(*it)->source;
-		setInputSource((eDVBCISlot *)(*it), false);
-#endif
-		if ((*it)->hasCCManager)
-			(*it)->ccmgrSession->ci_ccmgr_doClose((eDVBCISlot *)(*it));
-		eDVBCISession::deleteSessions((eDVBCISlot *)(*it));
-		(*it)->mmiSession = NULL;
-		(*it)->hasMMIManager = false;
-		(*it)->hasCAManager = false;
-		(*it)->hasCCManager = false;
-		(*it)->ccmgr_ready = false;
-		(*it)->hasDateTime = false;
-		(*it)->hasAppManager = false;
-		(*it)->mmiOpened = false;
-		(*it)->camIsReady = false;
-
-		(*it)->DataLast = false;
-		(*it)->DataRCV = false;
-		(*it)->SidBlackListed = false;
-		(*it)->bsids.clear();
-
-		(*it)->counter = 0;
-		(*it)->init = false;
-		(*it)->pollConnection = false;
-		sprintf((*it)->name, "unknown module %d", (*it)->slot);
-		(*it)->cam_caids.clear();
-
-		(*it)->newPids = false;
-		(*it)->newCapmt = false;
-		(*it)->multi = false;
-		for (int j = 0; j < CI_MAX_MULTI; j++)
-		{
-			(*it)->SID[j] = 0;
-			(*it)->recordUse[j] = false;
-			(*it)->liveUse[j] = false;
-		}
-		(*it)->TP = 0;
-		(*it)->ci_use_count = 0;
-		(*it)->pmtlen = 0;
-		(*it)->source = TUNER_A;
-		(*it)->camask = 0;
-		memset((*it)->pmtdata, 0, sizeof((*it)->pmtdata));
-
-		while ((*it)->sendqueue.size())
-		{
-			free((*it)->sendqueue.top().data);
-			(*it)->sendqueue.pop();
-		}
+		clearSlot(*it);
 
 		ioctl((*it)->fd, 0);
 		usleep(200000);
@@ -1405,6 +1620,7 @@ void cCA::ci_inserted(eDVBCISlot *slot)
 {
 	printf("1. cam (%d) status changed ->cam now present\n", slot->slot);
 
+	slotMutex.lock();
 	slot->mmiSession = NULL;
 	slot->hasMMIManager = false;
 	slot->hasCAManager = false;
@@ -1415,6 +1631,7 @@ void cCA::ci_inserted(eDVBCISlot *slot)
 	sprintf(slot->name, "unknown module %d", slot->slot);
 	slot->status = eStatusWait;
 	slot->connection_id = slot->slot + 1;
+	slotMutex.unlock();
 	/* Send a message to Neutrino cam_menu handler */
 	CA_MESSAGE *pMsg = (CA_MESSAGE *) malloc(sizeof(CA_MESSAGE));
 	memset(pMsg, 0, sizeof(CA_MESSAGE));
@@ -1423,58 +1640,16 @@ void cCA::ci_inserted(eDVBCISlot *slot)
 	pMsg->Slot = slot->slot;
 	SendMessage(pMsg);
 
+	slotMutex.lock();
 	slot->camIsReady = true;
+	slotMutex.unlock();
 }
 
 void cCA::ci_removed(eDVBCISlot *slot)
 {
 	printf("cam (%d) status changed ->cam now _not_ present\n", slot->slot);
-#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
-	last_source = (int)slot->source;
-	setInputSource(slot, false);
-#endif
-	if (slot->hasCCManager)
-		slot->ccmgrSession->ci_ccmgr_doClose(slot);
-	eDVBCISession::deleteSessions(slot);
-	slot->mmiSession = NULL;
-	slot->hasMMIManager = false;
-	slot->hasCAManager = false;
-	slot->hasCCManager = false;
-	slot->ccmgr_ready = false;
-	slot->hasDateTime = false;
-	slot->hasAppManager = false;
-	slot->mmiOpened = false;
-	slot->init = false;
-
-	slot->DataLast = false;
-	slot->DataRCV = false;
-	slot->SidBlackListed = false;
-	slot->bsids.clear();
-
-	slot->counter = 0;
-	slot->pollConnection = false;
-	sprintf(slot->name, "unknown module %d", slot->slot);
+	clearSlot(slot);
 	slot->status = eStatusNone;
-	slot->cam_caids.clear();
-
-	slot->newPids = false;
-	slot->newCapmt = false;
-	slot->multi = false;
-	for (int j = 0; j < CI_MAX_MULTI; j++)
-	{
-		slot->SID[j] = 0;
-		slot->recordUse[j] = false;
-		slot->liveUse[j] = false;
-	}
-	slot->TP = 0;
-	slot->ci_use_count = 0;
-	slot->pmtlen = 0;
-	slot->source = TUNER_A;
-	slot->camask = 0;
-	memset(slot->pmtdata, 0, sizeof(slot->pmtdata));
-
-	/* delete ci info file */
-	del_ci_info(slot->slot);
 	/* Send a message to Neutrino cam_menu handler */
 	CA_MESSAGE *pMsg = (CA_MESSAGE *) malloc(sizeof(CA_MESSAGE));
 	memset(pMsg, 0, sizeof(CA_MESSAGE));
@@ -1482,13 +1657,6 @@ void cCA::ci_removed(eDVBCISlot *slot)
 	pMsg->SlotType = CA_SLOT_TYPE_CI;
 	pMsg->Slot = slot->slot;
 	SendMessage(pMsg);
-
-	while (slot->sendqueue.size())
-	{
-		free(slot->sendqueue.top().data);
-		slot->sendqueue.pop();
-	}
-	slot->camIsReady = false;
 	usleep(100000);
 }
 
@@ -1579,19 +1747,26 @@ FROM_FIRST:
 				{
 					wait = true;
 					/* only writing any data here while status = eDataWrite */
+					queueData qe(NULL, 0);
+					slotMutex.lock();
 					if (!slot->sendqueue.empty())
 					{
-						const queueData &qe = slot->sendqueue.top();
+						qe = slot->sendqueue.front();
+						slot->sendqueue.pop_front();
+					}
+					slotMutex.unlock();
+					if (qe.data)
+					{
 						int res = write(slot->fd, qe.data, qe.len);
-						if (res >= 0 && (unsigned int)res == qe.len)
-						{
-							free(qe.data);
-							slot->sendqueue.pop();
-						}
-						else
-						{
+						bool sent = res >= 0 && (unsigned int)res == qe.len;
+						if (!sent)
 							printf("r = %d, %m\n", res);
-						}
+						SlotLock lock(slotMutex);
+						/* next time then, unless the module is being reset */
+						if (!sent && slot->status == eStatusWait)
+							slot->sendqueue.push_front(qe);
+						else
+							free(qe.data);
 					}
 				}
 				else if (status == eDataStatusChanged)
@@ -1608,14 +1783,27 @@ FROM_FIRST:
 				break;
 		} /* switch(slot->status) */
 
-		if (!slot->init && slot->camIsReady && last_source > -1)
+		slotMutex.lock();
+		int last = !slot->init && slot->camIsReady ? last_source : -1;
+		slotMutex.unlock();
+		if (last > -1)
 		{
-			slot->source = (u8)last_source;
-			setInputSource(slot, true);
-			last_source = -1;
+			InputLock lock(askTuners(last));
+			/* unless the thread of the other slot was faster */
+			if (slot->camIsReady && last_source == last)
+			{
+				slot->source = (u8)last_source;
+				if (!otherModule(slot->source, slot->slot))
+					setRoute(slot);
+				else
+					releaseInputs();
+				last_source = -1;
+			}
 		}
 #endif
-		if (slot->hasCAManager && slot->hasAppManager && !slot->init)
+		slotMutex.lock();
+		bool ready = slot->hasCAManager && slot->hasAppManager && !slot->init;
+		if (ready)
 		{
 			slot->init = true;
 
@@ -1631,7 +1819,10 @@ FROM_FIRST:
 
 			/* write ci info file */
 			write_ci_info(slot->slot, slot->cam_caids);
-
+		}
+		slotMutex.unlock();
+		if (ready)
+		{
 			/* Send a message to Neutrino cam_menu handler */
 			CA_MESSAGE *pMsg = (CA_MESSAGE *) malloc(sizeof(CA_MESSAGE));
 			memset(pMsg, 0, sizeof(CA_MESSAGE));
@@ -1644,13 +1835,19 @@ FROM_FIRST:
 			/* not necessary: the arrived capmt will be automaticly send */
 			//SendCaPMT(slot);
 		}
-		if (slot->hasCAManager && slot->hasAppManager && slot->newCapmt)
+		slotMutex.lock();
+		bool pending = slot->hasCAManager && slot->hasAppManager && !slot->capmts.empty();
+		slotMutex.unlock();
+		if (pending)
 		{
-			SendCaPMT(slot);
-			slot->newCapmt = false;
-			slot->firstCapmt = false;
-			if (slot->ccmgr_ready && slot->hasCCManager && slot->scrambled && !slot->SidBlackListed)
-				slot->ccmgrSession->resendKey(slot);
+			InputLock lock(askTuners());
+			if (!slot->capmts.empty())
+			{
+				SendCaPMT(slot);
+				slot->firstCapmt = false;
+				if (slot->ccmgr_ready && slot->hasCCManager && slot->scrambled && !slot->SidBlackListed)
+					slot->ccmgrSession->resendKey(slot);
+			}
 		}
 		/* slow down for hd51 to avoid high cpu load */
 		if (wait && slot->init && !slot->mmiOpened)
@@ -1662,26 +1859,22 @@ bool cCA::SendCaPMT(eDVBCISlot *slot)
 {
 	printf("%s -> %s\n", FILENAME, __func__);
 	if (slot->fd >= 0)
+		setRoute(slot);
+	for (; !slot->capmts.empty(); slot->capmts.pop_front())
 	{
-#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
-		setInputSource(slot, true);
-#endif
-		setSource(slot);
-	}
-	if ((slot->fd >= 0) && (slot->camIsReady))
-	{
-		if (slot->hasCAManager)
-		{
-			printf("buffered capmt(%d): > \n", slot->pmtlen);
+		if (slot->fd < 0 || !slot->camIsReady || !slot->hasCAManager)
+			continue;
+		const std::vector<unsigned char> &capmt = slot->capmts.front();
+		printf("buffered capmt(%d): > \n", (int)capmt.size());
 #if y_debug
-			for (unsigned int i = 0; i < slot->pmtlen; i++)
-				printf("%02X ", slot->pmtdata[i]);
-			printf("\n");
+		for (unsigned int i = 0; i < capmt.size(); i++)
+			printf("%02X ", capmt[i]);
+		printf("\n");
 #endif
-			if (slot->pmtlen == 0)
-				return true;
-			slot->camgrSession->sendSPDU(0x90, 0, 0, slot->pmtdata, slot->pmtlen);
-		}
+#if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
+		extractPids(slot, capmt);
+#endif
+		slot->camgrSession->sendSPDU(0x90, 0, 0, &capmt[0], capmt.size());
 	}
 	return true;
 }
